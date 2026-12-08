@@ -70,6 +70,17 @@ record = fmt["parser_class"]().parse("ecg_file.scp")
 
 A parser called directly returns the values as stored, without the conversion to mV that `FileParser.parse` applies. Convert with `record.to_physical().convert_units("mV")`.
 
+### Reading without the samples
+
+Two parsers can read a recording without its samples, to list long recordings quickly: `ISHNEHolterParser(read_samples=False)` and `CardionicsChainParser(read_samples=False)`. The record is the same except for the samples: each lead has its settings and an empty `samples` array. See [ISHNE Holter](../guides/formats.md#ishne-holter) and [Cardionics Holter chain](../guides/formats.md#cardionics-holter-chain).
+
+```python
+from ecgdatakit.parsing.parsers.cardionics_chain import CardionicsChainParser
+
+record = CardionicsChainParser(read_samples=False).parse("recording.chn")
+print(record.patient.patient_id, record.recording.date, record.recording.duration)
+```
+
 ### Auto-scaling
 
 `auto_scale` controls whether leads are automatically converted from raw ADC integers to millivolts.

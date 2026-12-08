@@ -826,10 +826,12 @@ class ECGFile:
     end: datetime | None = None
     """End of the file in the recording."""
     samples: int = 0
-    """Number of samples per lead the file takes in the leads."""
+    """Number of samples per lead the file takes in the leads. It is set
+    too when the record is read without its samples."""
     error: str = ""
-    """Why the file could not be read, empty if it was read. The samples of
-    an unreadable file are NaN in the leads."""
+    """Why the file could not be read, empty if it was read: the decoding
+    error, or that the file is missing. The samples of such a file are NaN
+    in the leads."""
 
     def __repr__(self) -> str:
         return _yaml_repr(self)
@@ -891,9 +893,10 @@ class ECGRecord:
     ecg_files: list[ECGFile] = field(default_factory=list)
     """Files that hold the samples, in recording order, when the record is
     split into several files (Cardionics Holter chain). The leads join the
-    samples of these files in this order. An unreadable file has its
-    ``error`` set and NaN samples. Empty for a record read from a
-    single file."""
+    samples of these files in this order. An unreadable or missing file has its
+    ``error`` set and NaN samples. The list is the same when the record
+    is read without its samples (``read_samples=False``). Empty for a
+    record read from a single file."""
 
     @property
     def median_beats(self) -> list[Lead]:

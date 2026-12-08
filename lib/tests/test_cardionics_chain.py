@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import binascii
+import dataclasses
 import struct
 import warnings
 from datetime import datetime, timedelta
@@ -300,6 +301,97 @@ class TestChunkNames:
         assert found == [name.lower() for name in names]
         np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
 
+    def test_files_named_with_a_dash_for_an_underscore(self, tmp_path: Path):
+        # The chain lists ..ABC_DE_1.ecg, the folder holds ..ABC-DE_1.ecg
+        listed = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path, chain=recorder_chain(listed))
+        record, other = parse(path)
+        assert other == [
+            (f"Cardionics chain: 2 chunk(s) of {PREFIX}.chn read from a file named with "
+             f"another separator (\"-\" for \"_\"), such as {PREFIX}_1.ecg for {listed}_1.ecg")]
+        chunks = record.raw_metadata["chunks"]
+        assert [c["name"] for c in chunks] == [f"{PREFIX}.ecg", f"{listed}_1.ecg", f"{listed}_2.ecg"]
+        assert [Path(c["filepath"]).name for c in chunks] == chunk_names(3)
+        assert [f.name for f in record.ecg_files] == [c["name"] for c in chunks]
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+
+    def test_chain_named_with_an_underscore_for_a_dash(self, tmp_path: Path):
+        # The first chunk has the name of the chain: ..ABC_DE.chn, read from ..ABC-DE.ecg
+        listed = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path)
+        renamed = path.rename(tmp_path / f"{listed}.chn")
+        record, other = parse(renamed)
+        assert other == [
+            (f"Cardionics chain: 1 chunk(s) of {listed}.chn read from a file named with "
+             f"another separator (\"-\" for \"_\"), such as {PREFIX}.ecg for {listed}.ecg")]
+        assert [Path(c["filepath"]).name for c in record.raw_metadata["chunks"]] == chunk_names(3)
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+
+    def test_files_named_with_an_underscore_for_a_dash(self, tmp_path: Path):
+        on_disk = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path, names=chunk_names(3, on_disk))
+        record, other = parse(path)
+        assert len(other) == 1 and "3 chunk(s)" in other[0]
+        assert [Path(c["filepath"]).name for c in record.raw_metadata["chunks"]] == chunk_names(
+            3, on_disk)
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+
+    def test_exact_name_comes_before_another_separator(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        other_file = tmp_path / f"{PREFIX.replace('-', '_')}_1.ecg"
+        other_file.write_bytes(ishne_chunk(0, 10, START, patient_id=b"P0002"))
+        record, other = parse(path)
+        assert other == []
+        assert Path(record.raw_metadata["chunks"][1]["filepath"]).name == f"{PREFIX}_1.ecg"
+
+    def test_case_comes_before_another_separator(self, tmp_path: Path):
+        listed = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path, chain=recorder_chain(listed))
+        # Same name as listed in another case, next to the file with another separator
+        (tmp_path / f"{listed}_1.ECG").write_bytes((tmp_path / f"{PREFIX}_1.ecg").read_bytes())
+        record, other = parse(path)
+        assert len(other) == 1 and "1 chunk(s)" in other[0]
+        found = Path(record.raw_metadata["chunks"][1]["filepath"]).name
+        assert found.lower() == f"{listed}_1.ecg".lower()
+
+    def test_two_files_with_another_separator_is_a_missing_chunk(self, tmp_path: Path):
+        # ..ABC_DE_1.ecg is listed, ..ABC-DE_1.ecg and ..ABC-DE-1.ecg both stand for it
+        listed = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path, chain=recorder_chain(listed))
+        (tmp_path / f"{PREFIX}-1.ecg").write_bytes((tmp_path / f"{PREFIX}_1.ecg").read_bytes())
+        record, other = parse(path)
+        assert other[0] == (f"Cardionics chain: 1 chunk(s) of {PREFIX}.chn read from a file "
+                            f"named with another separator (\"-\" for \"_\"), such as "
+                            f"{PREFIX}_2.ecg for {listed}_2.ecg")
+        assert other[1:] == [gap_warning(f"{listed}_1.ecg", 900, MISSING)]
+        assert record.raw_metadata["chunks"][1]["filepath"] is None
+        assert_gaps(record, [(9000, 18000)], 1951)
+
+    def test_folder_is_listed_once(self, tmp_path: Path, monkeypatch):
+        listed = PREFIX.replace("-", "_")
+        path = write_recording(tmp_path, chain=recorder_chain(listed))
+        listings = []
+        iterdir = Path.iterdir
+
+        def counted(self):
+            listings.append(self)
+            return iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", counted)
+        parse(path)
+        assert listings == [tmp_path]
+
+    def test_folder_is_not_listed_when_the_names_match(self, tmp_path: Path, monkeypatch):
+        path = write_recording(tmp_path)
+
+        def fail(self):
+            raise AssertionError("the folder was listed")
+
+        monkeypatch.setattr(Path, "iterdir", fail)
+        record, other = parse(path)
+        assert other == []
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+
     def test_chain_holding_only_end(self, tmp_path: Path):
         end = chain_record(900, 600, (17, 9, 2009, 8, 31, 6, 0), "End")
         record, other = parse(write_recording(tmp_path, seconds=(600,), chain=end))
@@ -403,18 +495,6 @@ class TestTimeline:
 
 
 class TestErrors:
-    def test_missing_first_chunk(self, tmp_path: Path):
-        path = write_recording(tmp_path)
-        (tmp_path / f"{PREFIX}.ecg").unlink()
-        with pytest.raises(CorruptedFileError, match=f"chunk {PREFIX}.ecg of .* is missing"):
-            parse(path)
-
-    def test_missing_listed_chunk(self, tmp_path: Path):
-        path = write_recording(tmp_path)
-        (tmp_path / f"{PREFIX}_2.ecg").unlink()
-        with pytest.raises(CorruptedFileError, match=f"chunk {PREFIX}_2.ecg of .* is missing"):
-            parse(path)
-
     def test_short_chunk(self, tmp_path: Path):
         with pytest.raises(CorruptedFileError,
                            match=f"chunk lengths of {PREFIX}.chn do not match its times: "
@@ -730,13 +810,6 @@ class TestUnreadableChunk:
         with pytest.raises(PermissionError, match="denied"):
             parse(path)
 
-    def test_missing_chunk_still_raises(self, tmp_path: Path):
-        path = write_recording(tmp_path)
-        overwrite_start(tmp_path / f"{PREFIX}.ecg")
-        (tmp_path / f"{PREFIX}_2.ecg").unlink()
-        with pytest.raises(CorruptedFileError, match=f"chunk {PREFIX}_2.ecg of .* is missing"):
-            parse(path)
-
     def test_other_chunks_still_checked_for_length(self, tmp_path: Path):
         path = write_recording(tmp_path, seconds=(900, 890, 151))
         overwrite_start(tmp_path / f"{PREFIX}.ecg")
@@ -831,6 +904,138 @@ class TestUnreadableChunk:
         assert record.to_dict(include_samples=False)["recording"]["date"] == "2009-09-17T08:21:06"
 
 
+MISSING = "file is missing"
+
+
+class TestMissingChunk:
+    """A chunk whose file is not in the folder is a gap, sized like an unreadable chunk."""
+
+    def test_chunk_in_the_middle(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}_1.ecg").unlink()
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}_1.ecg", 900, MISSING)]
+        assert_gaps(record, [(9000, 18000)], 1951)
+        assert record.recording.date == START
+        assert record.patient.patient_id == "P0001"
+
+    def test_ecg_files_and_metadata(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}_1.ecg").unlink()
+        record, _ = parse(path)
+        assert [(f.name, f.start, f.end, f.samples, f.error) for f in record.ecg_files] == [
+            (f"{PREFIX}.ecg", START, START + timedelta(seconds=900), 9000, ""),
+            (f"{PREFIX}_1.ecg", START + timedelta(seconds=900), START + timedelta(seconds=1800),
+             9000, MISSING),
+            (f"{PREFIX}_2.ecg", START + timedelta(seconds=1800), START + timedelta(seconds=1951),
+             1510, ""),
+        ]
+        chunks = record.raw_metadata["chunks"]
+        assert [c["error"] for c in chunks] == [None, MISSING, None]
+        assert [c["filepath"] for c in chunks] == [
+            str(tmp_path / f"{PREFIX}.ecg"), None, str(tmp_path / f"{PREFIX}_2.ecg")]
+        assert [c["first_sample"] for c in chunks] == [0, 9000, 18000]
+        assert [c["samples"] for c in chunks] == [9000, 9000, 1510]
+        assert chunks[1]["start"] is None
+        assert (chunks[1]["annotations"], chunks[1]["ishne"]) == ({}, {})
+        assert record.to_dict(include_samples=False)["ecg_files"][1]["error"] == MISSING
+
+    def test_first_chunk(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}.ecg").unlink()
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}.ecg", 900, MISSING),
+                         start_warning(f"{PREFIX}_1.ecg")]
+        assert_gaps(record, [(0, 9000)], 1951)
+        assert record.recording.date == START
+        assert record.raw_metadata["start_inferred_from"] == f"{PREFIX}_1.ecg"
+        assert record.patient.patient_id == "P0001"
+
+    def test_last_chunk(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}_2.ecg").unlink()
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}_2.ecg", 151, MISSING)]
+        assert_gaps(record, [(18000, 19510)], 1951)
+        assert record.recording.duration == timedelta(seconds=1951)
+
+    def test_last_chunk_without_end_record(self, tmp_path: Path):
+        # Its length is unknown: it is left out, as an unreadable chunk is
+        chain = recorder_chain()[:2 * 276]
+        path = write_recording(tmp_path, seconds=(900, 900, 40), chain=chain)
+        (tmp_path / f"{PREFIX}_2.ecg").unlink()
+        record, other = parse(path)
+        assert other == [
+            f"Cardionics chain: {PREFIX}.chn has no End record, the recording may be incomplete",
+            (f"Cardionics chain: chunk {PREFIX}_2.ecg of {PREFIX}.chn cannot be read and "
+             f"its length is unknown, it is left out: {MISSING}"),
+        ]
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1800))
+        last = record.ecg_files[2]
+        assert (last.start, last.end, last.samples, last.error) == (
+            START + timedelta(seconds=1800), None, 0, MISSING)
+
+    def test_missing_and_unreadable_chunks(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        overwrite_start(tmp_path / f"{PREFIX}.ecg")
+        (tmp_path / f"{PREFIX}_2.ecg").unlink()
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}.ecg", 900),
+                         gap_warning(f"{PREFIX}_2.ecg", 151, MISSING),
+                         start_warning(f"{PREFIX}_1.ecg")]
+        assert_gaps(record, [(0, 9000), (18000, 19510)], 1951)
+        assert [f.error for f in record.ecg_files] == [BAD_MAGIC, "", MISSING]
+
+    def test_gap_longer_than_a_chunk(self, tmp_path: Path):
+        chain = (recorder_chain()[:276]
+                 + chain_record(900, 5000, (17, 9, 2009, 9, 44, 18, 0), f"{PREFIX}_2.ecg")
+                 + chain_record(900, 5151, (17, 9, 2009, 9, 46, 49, 0), "End"))
+        path = write_recording(tmp_path, chain=chain)
+        (tmp_path / f"{PREFIX}_1.ecg").unlink()
+        with pytest.raises(CorruptedFileError,
+                           match=f"chunk {PREFIX}_1.ecg of {PREFIX}.chn cannot be read and the "
+                                 f"chain gives it 4100 s, more than the 900 s of a chunk: {MISSING}"):
+            parse(path)
+
+    def test_other_chunks_still_checked(self, tmp_path: Path):
+        path = write_recording(tmp_path, seconds=(900, 890, 151))
+        (tmp_path / f"{PREFIX}.ecg").unlink()
+        with pytest.raises(CorruptedFileError,
+                           match=f"{PREFIX}_1.ecg lasts 890000 ms, chain says 900000 ms$"):
+            parse(path)
+
+    def test_every_chunk_missing_raises(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        for name in chunk_names(3):
+            (tmp_path / name).unlink()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(CorruptedFileError) as raised:
+                CardionicsChainParser().parse(path)
+        assert str(raised.value) == (f"Cardionics chain: chunk {PREFIX}.ecg of {PREFIX}.chn "
+                                     "is missing")
+
+    def test_no_chunk_left_to_read_raises(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}.ecg").unlink()
+        overwrite_start(tmp_path / f"{PREFIX}_1.ecg")
+        (tmp_path / f"{PREFIX}_2.ecg").unlink()
+        with pytest.raises(CorruptedFileError, match=f"chunk {PREFIX}.ecg of .* is missing"):
+            parse(path)
+
+    def test_file_parser(self, tmp_path: Path):
+        path = write_recording(tmp_path)
+        (tmp_path / f"{PREFIX}_1.ecg").unlink()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            record = FileParser.parse(path)
+        assert [str(w.message) for w in caught] == [gap_warning(f"{PREFIX}_1.ecg", 900, MISSING)]
+        assert all(w.filename == __file__ for w in caught)
+        samples = record.leads[0].samples
+        assert np.isnan(samples[9000:18000]).all()
+        assert not np.isnan(samples[:9000]).any() and not np.isnan(samples[18000:]).any()
+
+
 def damage_patient_id(path: Path, checksum: bytes | None = None) -> None:
     """Overwrite the patient ID of a chunk header. Its checksum is then wrong, unless given."""
     data = bytearray(path.read_bytes())
@@ -921,6 +1126,275 @@ class TestDamagedHeader:
             f"{PREFIX}_2.ecg", 151,
             f"damaged header (wrong checksum), lead I has resolution 2.5, {PREFIX}.ecg has 1.0")
         assert_gaps(record, [(18000, 19510)], 1951)
+
+
+def parse_header(path: Path):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        record = CardionicsChainParser(read_samples=False).parse(path)
+    return record, [str(w.message) for w in caught]
+
+
+def without_samples(record) -> tuple[dict, dict]:
+    """What a record holds besides its samples: its dictionary and its raw metadata."""
+    data = record.to_dict(include_samples=False)
+    for lead in data["leads"]:
+        del lead["sample_count"]
+    raw = dict(record.raw_metadata)
+    raw["chunks"] = [
+        chunk | {"ishne": {k: v for k, v in chunk["ishne"].items() if k != "lead_fault_samples"}}
+        for chunk in raw["chunks"]]
+    return data, raw
+
+
+def recording(tmp_path: Path) -> Path:
+    return write_recording(tmp_path)
+
+
+def chunk_headers_with_their_own_start(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, chunk_starts=True)
+
+
+def lengths_within_one_second(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(900.5, 899.6, 151.9))
+
+
+def no_end_record(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(900, 900, 40), chain=recorder_chain()[:2 * 276])
+
+
+def stopped_within_its_first_second(tmp_path: Path) -> Path:
+    end = chain_record(900, 0, (17, 9, 2009, 8, 21, 6, 0), "End")
+    return write_recording(tmp_path, seconds=(0.5,), chain=end)
+
+
+def chunk_with_an_odd_byte(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    chunk = tmp_path / f"{PREFIX}_1.ecg"
+    chunk.write_bytes(chunk.read_bytes() + b"\x00")
+    return path
+
+
+def late_chunk(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    late = START + timedelta(seconds=960)
+    (tmp_path / f"{PREFIX}_1.ecg").write_bytes(ishne_chunk(9000, 9000, late))
+    return path
+
+
+def files_with_another_separator(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, chain=recorder_chain(PREFIX.replace("-", "_")))
+
+
+def gap_in_the_middle(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}_1.ecg")
+    return path
+
+
+def gap_at_the_start(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}.ecg")
+    return path
+
+
+def gap_at_the_start_chunk_starts(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path, chunk_starts=True)
+    overwrite_start(tmp_path / f"{PREFIX}.ecg")
+    return path
+
+
+def gap_at_the_start_one_chunk_left(tmp_path: Path) -> Path:
+    chain = recorder_chain()[:276] + chain_record(900, 1051, (17, 9, 2009, 8, 38, 49, 0), "End")
+    path = write_recording(tmp_path, seconds=(900, 151), chain=chain, chunk_starts=True)
+    overwrite_start(tmp_path / f"{PREFIX}.ecg")
+    return path
+
+
+def gap_at_the_start_and_no_start_time(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}.ecg")
+    remove_start_time(tmp_path / f"{PREFIX}_1.ecg")
+    remove_start_time(tmp_path / f"{PREFIX}_2.ecg")
+    return path
+
+
+def gap_at_the_end(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}_2.ecg")
+    return path
+
+
+def gap_at_the_end_without_end_record(tmp_path: Path) -> Path:
+    path = no_end_record(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}_2.ecg", size=600)
+    return path
+
+
+def damaged_header(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    damage_patient_id(tmp_path / f"{PREFIX}.ecg")
+    return path
+
+
+def missing_chunk(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    (tmp_path / f"{PREFIX}_1.ecg").unlink()
+    return path
+
+
+def missing_first_chunk(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    (tmp_path / f"{PREFIX}.ecg").unlink()
+    return path
+
+
+def missing_last_chunk_without_end_record(tmp_path: Path) -> Path:
+    path = no_end_record(tmp_path)
+    (tmp_path / f"{PREFIX}_2.ecg").unlink()
+    return path
+
+
+def every_chunk_missing(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    for name in chunk_names(3):
+        (tmp_path / name).unlink()
+    return path
+
+
+def missing_chunk_longer_than_a_chunk(tmp_path: Path) -> Path:
+    path = gap_longer_than_a_chunk(tmp_path)
+    (tmp_path / f"{PREFIX}_1.ecg").unlink()
+    return path
+
+
+def short_chunk(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(900, 890, 151))
+
+
+def total_over_one_second(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(900.9, 900.9, 151.9))
+
+
+def other_patient(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    (tmp_path / f"{PREFIX}_1.ecg").write_bytes(ishne_chunk(9000, 9000, START, patient_id=b"P0002"))
+    return path
+
+
+def other_sampling_rate(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    (tmp_path / f"{PREFIX}_1.ecg").write_bytes(ishne_chunk(0, 18000, START, rate=20))
+    return path
+
+
+def no_chunk_can_be_read(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path)
+    for name in chunk_names(3):
+        overwrite_start(tmp_path / name)
+    return path
+
+
+def gap_longer_than_a_chunk(tmp_path: Path) -> Path:
+    chain = (recorder_chain()[:276]
+             + chain_record(900, 5000, (17, 9, 2009, 9, 44, 18, 0), f"{PREFIX}_2.ecg")
+             + chain_record(900, 5151, (17, 9, 2009, 9, 46, 49, 0), "End"))
+    path = write_recording(tmp_path, chain=chain)
+    overwrite_start(tmp_path / f"{PREFIX}_1.ecg")
+    return path
+
+
+def gap_and_short_chunk(tmp_path: Path) -> Path:
+    path = write_recording(tmp_path, seconds=(900, 890, 151))
+    overwrite_start(tmp_path / f"{PREFIX}.ecg")
+    return path
+
+
+READABLE = [
+    recording, chunk_headers_with_their_own_start, lengths_within_one_second, no_end_record,
+    stopped_within_its_first_second, chunk_with_an_odd_byte, late_chunk,
+    files_with_another_separator, gap_in_the_middle, gap_at_the_start,
+    gap_at_the_start_chunk_starts, gap_at_the_start_one_chunk_left,
+    gap_at_the_start_and_no_start_time, gap_at_the_end, gap_at_the_end_without_end_record,
+    damaged_header, missing_chunk, missing_first_chunk, missing_last_chunk_without_end_record,
+]
+REJECTED = [
+    every_chunk_missing, missing_chunk_longer_than_a_chunk, short_chunk, total_over_one_second, other_patient, other_sampling_rate,
+    no_chunk_can_be_read, gap_longer_than_a_chunk, gap_and_short_chunk,
+]
+
+
+class TestWithoutSamples:
+    """read_samples=False: the header of each chunk is read, not its samples."""
+
+    def test_samples_are_read_by_default(self):
+        assert CardionicsChainParser().read_samples is True
+
+    @pytest.mark.parametrize("recording", READABLE, ids=lambda f: f.__name__)
+    def test_record_and_warnings_are_the_same_without_the_samples(self, tmp_path: Path, recording):
+        path = recording(tmp_path)
+        full, expected = parse(path)
+        header, other = parse_header(path)
+        assert other == expected
+        assert without_samples(header) == without_samples(full)
+        assert header.recording.duration == full.recording.duration
+        assert [dataclasses.replace(lead, samples=None) for lead in header.leads] == [
+            dataclasses.replace(lead, samples=None) for lead in full.leads]
+        for lead in header.leads:
+            assert lead.samples.dtype == np.float64
+            assert lead.samples.shape == (0,)
+        # The lengths are those of the samples the full parse joins
+        assert sum(f.samples for f in header.ecg_files) == len(full.leads[0].samples)
+
+    @pytest.mark.parametrize("recording", REJECTED, ids=lambda f: f.__name__)
+    def test_errors_are_the_same_without_the_samples(self, tmp_path: Path, recording):
+        path = recording(tmp_path)
+        with pytest.raises(CorruptedFileError) as full:
+            parse(path)
+        with pytest.raises(CorruptedFileError) as header:
+            parse_header(path)
+        assert str(header.value) == str(full.value)
+
+    def test_samples_are_not_read(self, tmp_path: Path, monkeypatch):
+        path = write_recording(tmp_path)
+
+        def fail(*args, **kwargs):
+            raise AssertionError("the samples were read")
+
+        monkeypatch.setattr(ishne_holter.ISHNEHolterParser, "_read_signal", fail)
+        monkeypatch.setattr(np, "memmap", fail)
+        record, other = parse_header(path)
+        assert other == []
+        assert [f.samples for f in record.ecg_files] == [9000, 9000, 1510]
+        assert record.recording.duration == timedelta(seconds=1951)
+
+    def test_patient_and_start_when_the_first_chunk_cannot_be_read(self, tmp_path: Path):
+        record, other = parse_header(gap_at_the_start(tmp_path))
+        assert other == [gap_warning(f"{PREFIX}.ecg", 900), start_warning(f"{PREFIX}_1.ecg")]
+        assert record.patient.patient_id == "P0001"
+        assert record.recording.date == START
+        assert record.raw_metadata["start_inferred_from"] == f"{PREFIX}_1.ecg"
+        first = record.ecg_files[0]
+        assert (first.start, first.end, first.samples, first.error) == (
+            START, START + timedelta(seconds=900), 9000, BAD_MAGIC)
+
+    def test_chunk_headers_are_read_without_the_samples(self, tmp_path: Path, monkeypatch):
+        path = write_recording(tmp_path)
+        options = []
+        init = ishne_holter.ISHNEHolterParser.__init__
+
+        def recorded(self, read_samples=True):
+            options.append(read_samples)
+            init(self, read_samples)
+
+        monkeypatch.setattr(ishne_holter.ISHNEHolterParser, "__init__", recorded)
+        parse_header(path)
+        parse(path)
+        assert options == [False] * 3 + [True] * 3
+
+    def test_file_parser_still_reads_the_samples(self, tmp_path: Path):
+        record = FileParser.parse(write_recording(tmp_path))
+        assert len(record.leads[0].samples) == 19510
 
 
 class TestDetection:

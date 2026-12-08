@@ -47,6 +47,8 @@ A binary format defined by the International Society for Holter and Noninvasive 
 
 The number of samples is taken from the file size: some writers store a nominal or wrong count in the header (both are kept in `raw_metadata`). Leads whose code is 0 (unknown) or 1 (generic bipolar) have no name in the file and are named `Lead 1`, `Lead 2`...
 
+**Without the samples.** `ISHNEHolterParser(read_samples=False).parse(path)` reads the header and the comments only. The record is the same except for the samples: each lead has its settings and an empty `samples` array. `recording.duration` and `raw_metadata["samples_per_lead"]` still give the length of the recording, from the file size. `raw_metadata["lead_fault_samples"]` is `None`, since counting them needs the samples. `FileParser.parse` always reads the samples.
+
 **Beat annotations.** A Holter often comes with a beat annotation file of the same name, `.ann`, in the layout the THEW defines ([ECG Annotations file](http://thew-project.org/papers/ishneAnn.pdf)): the ISHNE header of the recording with the magic `ANN  1.0`, the position of the first annotation, then one 4-byte record per beat (label, second label, samples since the previous beat). {func}`~ecgdatakit.read_ishne_annotations` reads it into a {class}`~ecgdatakit.models.BeatAnnotations`: positions in samples of the recording, labels (`N` normal, `V` ventricular, `S` supraventricular, `X` artefact, `U` unknown...) and second labels. A `!` record (timeout) only extends an interval longer than 65535 samples and is not returned as a beat.
 
 ```python
@@ -68,25 +70,26 @@ What the parser reads:
 - **Chunk times.** The first chunk runs from 0 to the start of the first listed chunk. Each listed chunk runs to the start of the next one, and the last one to `End`. A chain holding only an `End` record at 0 s is a recording stopped within its first second.
 - **Signal.** Each chunk is read with `ISHNEHolterParser`, and the leads are joined in the order of the chain, not in the order of the file names. Patient, recording start, device and lead settings come from the first chunk, or from the first one that can be read (see below). The duration is that of all the samples.
 - **Chunk files.** They are looked up in the folder of the `.chn` file, whatever their case. A folder stored in the chain is ignored.
+- **Chunk files named with `-` for `_`.** A chunk that is not found is looked up with `-` for `_`, and `_` for `-`, in its name: `090917082106ABC-DE_1.ecg` for `090917082106ABC_DE_1.ecg`. The file is used if it is the only one of the folder with that name, otherwise the chunk is missing (see below). A `UserWarning` gives the number of chunks read that way. `record.ecg_files` and the `name` of `raw_metadata["chunks"]` keep the name of the chain, `filepath` gives the file used.
 
 Checks:
 
-- A missing chunk, a chunk listed twice, a chunk of another patient, a chunk whose leads, sampling rate or scale differ from the first one that can be read, or chunk times that do not increase raise `CorruptedFileError`.
+- A chunk listed twice, a chunk of another patient, a chunk whose leads, sampling rate or scale differ from the first one that can be read, or chunk times that do not increase raise `CorruptedFileError`.
 - The samples of each chunk must last as long as the chunk in the chain (its end minus its start), and the samples of all the chunks as long as the recording given by `End`, within 1 s since the chain stores whole seconds. Otherwise the leads would not match the chain times, and `CorruptedFileError` is raised with the chunks that differ.
 - A chunk whose header start time is neither the start of the recording nor the end of the previous chunks issues a `UserWarning`.
 - A chain without an `End` record issues a `UserWarning`. The last chunk and the total length are then not checked.
 - Warnings and errors raised while reading a chunk name the chunk.
 
-Chunks that cannot be read:
+Chunks that cannot be read, or are missing:
 
-- **Gap.** A chunk file that is present but is not a valid ISHNE file (for example, its header was overwritten on a damaged disk) is a gap. Its samples are NaN in every lead, for the time the chain gives it, so the next samples keep their time and nothing is joined across the gap. A `UserWarning` names the chunk and the reason.
-- **Where the gap is.** The entry of the chunk in `record.ecg_files` has `error` set, with its `start`, `end` and number of samples. Filtering and resampling refuse NaN samples, so leave the gaps out first.
+- **Gap.** A chunk file that is not a valid ISHNE file (for example, its header was overwritten on a damaged disk) is a gap. So is a chunk whose file is missing: not found under its name, in another case, or with `-` for `_`. Its samples are NaN in every lead, for the time the chain gives it, so the next samples keep their time and nothing is joined across the gap. A `UserWarning` names the chunk and the reason.
+- **Where the gap is.** The entry of the chunk in `record.ecg_files` has `error` set, with its `start`, `end` and number of samples. `error` is `file is missing` for a missing chunk, the decoding error otherwise. Filtering and resampling refuse NaN samples, so leave the gaps out first.
 - **Start of the recording.** If the first chunk cannot be read, `record.recording.date` is taken from the headers of the other chunks, with a `UserWarning`. A header holds the start of the recording or the start of its chunk. Two headers that agree tell which. With one header, the write times of the chain decide, and the start must be within one minute of them. If the start cannot be found, `record.recording.date` is `None`.
 - **Last chunk of a chain without `End`.** Its length is unknown, so it is left out of the leads, with a warning. Its `end` is `None`.
 - **Damaged header.** A chunk whose header can be read, but has a wrong checksum and differs from the other chunks (patient, leads, sampling rate or scale), is a gap too. This applies only when another chunk has a right checksum, which then gives the patient and the lead settings.
 - **Gap length.** A gap longer than the chunk length of the chain raises `CorruptedFileError`: the chain times are then wrong.
 - **Other chunks.** They are checked as usual.
-- If no chunk can be read, `CorruptedFileError` is raised. A missing chunk file always raises.
+- If no chunk can be read, `CorruptedFileError` is raised. This includes a chain whose chunks are all missing.
 
 To know if a recording has gaps:
 
@@ -108,12 +111,29 @@ for chunk in record.raw_metadata["chunks"]:
 
 `record.ecg_files` lists the chunks in order, as {class}`~ecgdatakit.models.ECGFile` entries: file name, start and end in the recording (from the chain times, or from the samples for the last chunk of a chain without `End`), number of samples, and `error`. `error` is empty for a chunk that was read. Otherwise it gives the reason, and `samples` is the length of the gap. The first chunk starts at `record.recording.date`.
 
-`raw_metadata["chunks"]` gives more detail on each chunk. Each entry gives the chunk file (`name`, `filepath`), the index of its first sample in the joined leads (`first_sample`), its number of samples (`samples`), why it could not be read (`error`, `None` for a chunk that was read), its start time from its ISHNE header (`start`), its times in the chain (`start_s`, `end_s`, in seconds from the start of the recording), the values of its chain record (`nominal_s`, `written_at`), `listed` (`False` for the first chunk, which has no record, so its `nominal_s` and `written_at` are `None`), its own annotations (`annotations`) and its own `raw_metadata` (`ishne`). For a chunk that could not be read, `start` is `None`, and `annotations` and `ishne` are empty. `raw_metadata["end_record"]`, `raw_metadata["end_elapsed_s"]` and `raw_metadata["end_written_at"]` describe the `End` record. `raw_metadata["start_inferred_from"]` names the chunk that gave the start of the recording if the first chunk could not be read, and is `None` otherwise.
+`raw_metadata["chunks"]` gives more detail on each chunk. Each entry gives the chunk file (`name`, `filepath`), the index of its first sample in the joined leads (`first_sample`), its number of samples (`samples`), why it could not be read (`error`, `None` for a chunk that was read), its start time from its ISHNE header (`start`), its times in the chain (`start_s`, `end_s`, in seconds from the start of the recording), the values of its chain record (`nominal_s`, `written_at`), `listed` (`False` for the first chunk, which has no record, so its `nominal_s` and `written_at` are `None`), its own annotations (`annotations`) and its own `raw_metadata` (`ishne`). For a chunk that could not be read, `start` is `None`, and `annotations` and `ishne` are empty. For a missing chunk, `filepath` is `None` too. `raw_metadata["end_record"]`, `raw_metadata["end_elapsed_s"]` and `raw_metadata["end_written_at"]` describe the `End` record. `raw_metadata["start_inferred_from"]` names the chunk that gave the start of the recording if the first chunk could not be read, and is `None` otherwise.
 
 ```python
 from ecgdatakit import FileParser
 
 record = FileParser.parse("recording.chn")
+for f in record.ecg_files:
+    print(f.name, f.start, f.end, f.samples, f.error or "read")
+```
+
+Without the samples:
+
+`CardionicsChainParser(read_samples=False)` reads the header of each chunk and not its samples, which takes a small part of the time. Use it to list recordings: patient, start, duration, chunks and gaps.
+
+- **Same checks.** The number of samples of a chunk comes from the size of its file, as when the samples are read. The chain is checked the same way, with the same warnings and errors. A chunk that cannot be read is a gap, and the patient and the start of the recording come from the other chunks.
+- **Same record, without the samples.** Each lead has its settings and an empty `samples` array. `record.recording.duration`, `record.ecg_files` and `raw_metadata["chunks"]` are those of the full recording. In `raw_metadata["chunks"]`, `ishne["lead_fault_samples"]` is `None`, since counting them needs the samples.
+- **Called directly.** `FileParser.parse` always reads the samples, so the parser is called directly. As for any parser called directly, `record.file_format.name` and `record.file_format.parser` are not set.
+
+```python
+from ecgdatakit.parsing.parsers.cardionics_chain import CardionicsChainParser
+
+record = CardionicsChainParser(read_samples=False).parse("recording.chn")
+print(record.patient.patient_id, record.recording.date, record.recording.duration)
 for f in record.ecg_files:
     print(f.name, f.start, f.end, f.samples, f.error or "read")
 ```

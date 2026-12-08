@@ -22,9 +22,14 @@ order of the chain. The samples of each chunk, and of all the chunks
 together, must last as long as the chain says, within 1 s since the chain
 stores whole seconds.
 
-A chunk that cannot be read is a gap: its samples are NaN, for the time the
-chain gives it, so the next samples keep their time. If the first chunk
-cannot be read, the start of the recording is taken from the other chunks.
+A chunk that cannot be read, or whose file is missing, is a gap: its samples
+are NaN, for the time the chain gives it, so the next samples keep their
+time. If the first chunk cannot be read, the start of the recording is taken
+from the other chunks.
+
+With ``read_samples=False`` only the header of each chunk is read. The
+chain is checked the same way, from the number of samples each file holds,
+and the record is the same without the samples.
 """
 
 from __future__ import annotations
@@ -52,6 +57,8 @@ _EXT = ".chn"
 _RECORD = 276
 _NAME_OFFSET = 22
 _END = "end"
+# Error of a chunk whose file is not in the folder
+_MISSING = "file is missing"
 _CHUNK_EXT = ".ecg"
 _TOLERANCE_S = 2.0
 _LENGTH_TOLERANCE_MS = 1000
@@ -86,15 +93,61 @@ class _Segment:
 
 @dataclass
 class _Chunk:
-    """One chunk file. *record* is None if the file cannot be read."""
+    """One chunk file. *record* is None if the file cannot be read or is missing."""
     segment: _Segment
-    path: Path
+    # None if the folder does not hold the file
+    path: Path | None
     record: ECGRecord | None
-    # Samples per lead in the joined leads
+    # Samples per lead the chunk takes in the recording
     samples: int
     # Why the file cannot be read, and the error raised if no chunk can be
     error: str = ""
     failure: ECGDataKitError | None = None
+
+
+def _separator_key(name: str) -> str:
+    """Key shared by file names that differ only by their case, or by "-" for "_"."""
+    return name.lower().replace("-", "_")
+
+
+class _ChunkFolder:
+    """Looks up the chunk files of a chain in its folder.
+
+    The folder is listed once, and only when a chunk is not there under the
+    name the chain gives it.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+        self._by_case: dict[str, Path] | None = None
+        self._by_separator: dict[str, list[Path]] = {}
+        # (name in the chain, file used) of the chunks found with another separator
+        self.renamed: list[tuple[str, str]] = []
+
+    def find(self, name: str) -> Path | None:
+        """File of the chunk *name*, None if the folder does not hold it.
+
+        The exact name is tried first, then the name in any case, then the
+        name with "-" for "_" or "_" for "-". This last match is kept only
+        if a single file has it, and is recorded in :attr:`renamed`.
+        """
+        exact = self._folder / name
+        if exact.is_file():
+            return exact
+        if self._by_case is None:
+            self._by_case = {}
+            for path in self._folder.iterdir():
+                if path.is_file():
+                    self._by_case.setdefault(path.name.lower(), path)
+                    self._by_separator.setdefault(_separator_key(path.name), []).append(path)
+        found = self._by_case.get(name.lower())
+        if found is not None:
+            return found
+        candidates = self._by_separator.get(_separator_key(name), [])
+        if len(candidates) != 1:
+            return None
+        self.renamed.append((name, candidates[0].name))
+        return candidates[0]
 
 
 def _read_entry(data: bytes, offset: int) -> _Entry:
@@ -144,6 +197,17 @@ class CardionicsChainParser(Parser):
     FILE_EXTENSIONS = [_EXT]
     PRIORITY = 45
 
+    def __init__(self, read_samples: bool = True) -> None:
+        """*read_samples*: ``False`` reads the header of each chunk only,
+        not its samples, which takes a small part of the time. The chain
+        is checked the same way and the record is the same except for the
+        samples: each lead has its settings and an empty ``samples``
+        array. ``recording.duration``, ``ecg_files`` and
+        ``raw_metadata["chunks"]`` still give the length of the recording
+        and of each chunk, from the sizes of the files.
+        """
+        self.read_samples = read_samples
+
     @staticmethod
     def can_parse(file_path: Path, header: bytes) -> bool:
         path = Path(file_path)
@@ -158,7 +222,17 @@ class CardionicsChainParser(Parser):
         if not path.exists():
             raise FileNotFoundError(f"File not found: {path}")
         segments, end = self._read_chain(path)
-        chunks = [self._read_chunk(path, s, self._locate(path, s.name)) for s in segments]
+        folder = _ChunkFolder(path.parent)
+        chunks = [self._read_chunk(path, s, folder.find(s.name), self.read_samples)
+                  for s in segments]
+        if folder.renamed:
+            name, used = folder.renamed[0]
+            warnings.warn(
+                f"Cardionics chain: {len(folder.renamed)} chunk(s) of {path.name} read from "
+                f"a file named with another separator (\"-\" for \"_\"), such as {used} "
+                f"for {name}",
+                stacklevel=2,
+            )
         unread = [c for c in chunks if c.record is None]
         if len(unread) == len(chunks):
             raise unread[0].failure
@@ -169,7 +243,7 @@ class CardionicsChainParser(Parser):
         self._check_duration(path, chunks)
         start, source = self._recording_start(path, chunks, end)
         self._check_timeline(path, chunks, start)
-        return self._join(path, chunks, end, start, source, reference)
+        return self._join(path, chunks, end, start, source, reference, self.read_samples)
 
     @staticmethod
     def _read_chain(path: Path) -> tuple[list[_Segment], _Entry | None]:
@@ -231,26 +305,21 @@ class CardionicsChainParser(Parser):
         return segments, end
 
     @staticmethod
-    def _locate(chain: Path, name: str) -> Path | None:
-        exact = chain.parent / name
-        if exact.is_file():
-            return exact
-        # The chain may not match the case of the file names on disk
-        wanted = name.lower()
-        return next((p for p in chain.parent.iterdir()
-                     if p.name.lower() == wanted and p.is_file()), None)
+    def _read_chunk(chain: Path, segment: _Segment, path: Path | None,
+                    read_samples: bool = True) -> _Chunk:
+        """Read a chunk file, or its header only without *read_samples*.
 
-    @staticmethod
-    def _read_chunk(chain: Path, segment: _Segment, path: Path | None) -> _Chunk:
-        """Read a chunk file. An unreadable file gives a chunk without record."""
+        An unreadable or missing file gives a chunk without record.
+        """
         where = f"Cardionics chain: chunk {segment.name} of {chain.name}"
         if path is None:
-            raise CorruptedFileError(f"{where} is missing")
+            return _Chunk(segment, None, None, 0, _MISSING,
+                          CorruptedFileError(f"{where} is missing"))
         caught: list[warnings.WarningMessage] = []
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                record = ishne_holter.ISHNEHolterParser().parse(path)
+                record = ishne_holter.ISHNEHolterParser(read_samples=read_samples).parse(path)
         except ECGDataKitError as e:
             failure = type(e)(f"{where}: {e}")
             # The cause is kept without its traceback, which holds memory
@@ -267,7 +336,8 @@ class CardionicsChainParser(Parser):
                 warnings.warn(f"{where}: {w.message}", w.category, stacklevel=3)
         if not record.leads:
             raise CorruptedFileError(f"{where} holds no lead")
-        return _Chunk(segment, path, record, len(record.leads[0].samples))
+        # Counted from the size of the file, so the same with and without the samples
+        return _Chunk(segment, path, record, record.raw_metadata["samples_per_lead"])
 
     @staticmethod
     def _check_chunks(chain: Path, chunks: list[_Chunk]) -> _Chunk:
@@ -448,11 +518,8 @@ class CardionicsChainParser(Parser):
             )
 
     @staticmethod
-    def _join(chain: Path, chunks: list[_Chunk], end: _Entry | None, origin: datetime | None,
-              source: _Chunk | None, reference: _Chunk) -> ECGRecord:
-        # Patient, device and lead settings come from the reference chunk
-        first = reference.record
-        templates: list = list(first.leads)
+    def _join_samples(chunks: list[_Chunk], templates: list) -> list:
+        """Leads of the recording: the samples of the chunks, joined in order."""
         # None for an unreadable chunk, replaced by NaN below
         parts = [[c.record.leads[i].samples if c.record is not None else None for c in chunks]
                  for i in range(len(templates))]
@@ -467,6 +534,16 @@ class CardionicsChainParser(Parser):
                                       for c, part in zip(chunks, parts[i])])
             leads.append(dataclasses.replace(template, samples=samples))
             parts[i] = []
+        return leads
+
+    @classmethod
+    def _join(cls, chain: Path, chunks: list[_Chunk], end: _Entry | None,
+              origin: datetime | None, source: _Chunk | None, reference: _Chunk,
+              read_samples: bool = True) -> ECGRecord:
+        # Patient, device and lead settings come from the reference chunk
+        first = reference.record
+        # Without the samples, the leads of the reference chunk are already empty
+        leads = cls._join_samples(chunks, list(first.leads)) if read_samples else list(first.leads)
 
         rate = leads[0].sampling_rate
         total = sum(c.samples for c in chunks)
@@ -496,7 +573,7 @@ class CardionicsChainParser(Parser):
             ))
             chunk_meta.append({
                 "name": segment.name,
-                "filepath": str(c.path),
+                "filepath": str(c.path) if c.path is not None else None,
                 "listed": segment.listed,
                 "first_sample": position,
                 "samples": c.samples,

@@ -348,6 +348,117 @@ class TestISHNEEmptyData:
 
 
 # ---------------------------------------------------------------------------
+# Header only (read_samples=False)
+# ---------------------------------------------------------------------------
+
+def _parse_header(path: Path) -> tuple[ECGRecord, list[warnings.WarningMessage]]:
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        record = ISHNEHolterParser(read_samples=False).parse(path)
+    return record, list(w)
+
+
+def _without_samples(record: ECGRecord) -> tuple[dict, dict]:
+    """What a record holds besides its samples: its dictionary and its raw metadata."""
+    data = record.to_dict(include_samples=False)
+    for lead in data["leads"]:
+        del lead["sample_count"]
+    raw = {k: v for k, v in record.raw_metadata.items() if k != "lead_fault_samples"}
+    return data, raw
+
+
+class TestISHNEHolterWithoutSamples:
+    def test_samples_are_read_by_default(self):
+        assert ISHNEHolterParser().read_samples is True
+
+    def test_leads_keep_their_settings_and_hold_no_samples(self, tmp_path: Path):
+        record, w = _parse_header(_build(tmp_path, nleads=3, samples=10))
+        assert not w
+        assert [lead.label for lead in record.leads] == [
+            lead.label for lead in _parse(tmp_path / "edge.ecg")[0].leads]
+        for lead in record.leads:
+            assert lead.samples.dtype == np.float64
+            assert lead.samples.shape == (0,)
+            assert lead.sampling_rate == 200
+
+    def test_record_is_the_same_without_the_samples(self, tmp_path: Path):
+        path = _build(tmp_path, var_block="Holter 24h".encode("latin-1"),
+                      at={274: ("", b"Hospital A")})
+        full, _ = _parse(path)
+        header, w = _parse_header(path)
+        assert not w
+        assert _without_samples(header) == _without_samples(full)
+        assert header.annotations["comments"] == "Holter 24h"
+        assert header.patient.age == full.patient.age
+
+    def test_length_comes_from_the_file_size(self, tmp_path: Path):
+        # The header declares 400 samples per lead, the file holds 399
+        record, w = _parse_header(_build(tmp_path, trim=4))
+        assert not w
+        assert record.raw_metadata["ecg_size"] == 400
+        assert record.raw_metadata["samples_per_lead"] == 399
+        assert record.recording.duration == _parse(tmp_path / "edge.ecg")[0].recording.duration
+        assert record.recording.duration.total_seconds() == 399 / 200
+
+    def test_fault_samples_are_not_counted(self, tmp_path: Path):
+        record, _ = _parse_header(_build(tmp_path, at={524: ("<h", -32768)}))
+        assert record.raw_metadata["lead_fault_samples"] is None
+
+    def test_samples_are_not_read(self, tmp_path: Path, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AssertionError("the samples were read")
+
+        monkeypatch.setattr(ISHNEHolterParser, "_read_signal", fail)
+        monkeypatch.setattr(np, "memmap", fail)
+        record, _ = _parse_header(_build(tmp_path))
+        assert record.raw_metadata["samples_per_lead"] == 400
+
+    @pytest.mark.parametrize("fields", [
+        {"trim": 2},                              # incomplete final frame
+        {"crc": False, "at": {8: ("<H", 0x1234)}},  # wrong checksum
+        {"at": {18: ("<i", 600)}},                # variable block offset
+        {"at": {158: ("<h", -9)}},                # lead not present
+    ])
+    def test_same_warnings(self, tmp_path: Path, fields: dict):
+        path = _build(tmp_path, **fields)
+        full, expected = _parse(path)
+        header, w = _parse_header(path)
+        assert expected
+        assert [(x.category, str(x.message)) for x in w] == [
+            (x.category, str(x.message)) for x in expected]
+        assert all(x.filename == __file__ for x in w)
+        assert _without_samples(header) == _without_samples(full)
+
+    def test_odd_trailing_byte_warns(self, tmp_path: Path):
+        p = tmp_path / "odd.ecg"
+        p.write_bytes(create_ishne_binary(nleads=2, samples_per_lead=10) + b"\x07")
+        record, caught = _parse_header(p)
+        assert any("odd number of data bytes" in str(x.message) for x in caught)
+        assert record.raw_metadata["samples_per_lead"] == 10
+
+    def test_file_without_a_sample_frame_raises(self, tmp_path: Path):
+        p = tmp_path / "empty.ecg"
+        p.write_bytes(create_ishne_binary(nleads=2, samples_per_lead=10)[:522])
+        with pytest.raises(CorruptedFileError, match="no complete sample frame"):
+            ISHNEHolterParser(read_samples=False).parse(p)
+
+    def test_invalid_header_raises(self, tmp_path: Path):
+        p = _build(tmp_path, at={156: ("<h", 40)})
+        with pytest.raises(CorruptedFileError, match="lead count is 40"):
+            ISHNEHolterParser(read_samples=False).parse(p)
+
+    def test_not_an_ishne_file_raises(self, tmp_path: Path):
+        p = tmp_path / "other.ecg"
+        p.write_bytes(b"NOTISHNE" + bytes(600))
+        with pytest.raises(CorruptedFileError, match="Bad ISHNE magic number"):
+            ISHNEHolterParser(read_samples=False).parse(p)
+
+    def test_file_parser_still_reads_the_samples(self, ishne_file: Path):
+        record = FileParser.parse(ishne_file)
+        assert all(len(lead.samples) > 0 for lead in record.leads)
+
+
+# ---------------------------------------------------------------------------
 # Beat annotation files (.ann)
 # ---------------------------------------------------------------------------
 

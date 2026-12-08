@@ -86,6 +86,33 @@ needs the new names.
   the other files. A file whose header is damaged but still readable
   (wrong checksum, other patient or leads than the rest) is a gap too. A
   gap longer than one file of the chain raises `CorruptedFileError`.
+- **Cardionics Holter chain: missing files.** A file of the chain that is
+  not in the folder no longer stops the parsing either. It is a gap like
+  a damaged file: NaN samples for the time the chain gives it, a warning,
+  and the same rules for the length of the gap and the start of the
+  recording. Its `ECGFile` entry has `error` set to `file is missing`,
+  and its `filepath` in `raw_metadata["chunks"]` is `None`. A chain with
+  no file left to read raises `CorruptedFileError`.
+- **ISHNE Holter and Cardionics Holter chain: reading without the
+  samples.** `ISHNEHolterParser(read_samples=False)` and
+  `CardionicsChainParser(read_samples=False)` read the headers only, which
+  takes a small part of the time. This is meant for listing recordings:
+  patient, start, duration, files and gaps. The record is the same except
+  for the samples: each lead has its settings and an empty `samples`
+  array. The lengths come from the sizes of the files, as when the samples
+  are read. A chain is checked the same way, with the same warnings and
+  errors, and a first file that cannot be read still gets its patient and
+  start from the other files. Only `raw_metadata["lead_fault_samples"]`
+  of an ISHNE file needs the samples, and is `None` without them.
+  `FileParser.parse` reads the samples as before. See
+  [Cardionics Holter chain](formats.md#cardionics-holter-chain).
+- **Cardionics Holter chain: files named with `-` for `_`.** Some chains
+  list `090917082106ABC_DE_1.ecg` when the file is named
+  `090917082106ABC-DE_1.ecg`, or the other way round. Such a file is
+  used when it is the only one of the folder with that name, and a
+  warning gives the number of files read that way. Otherwise the file is
+  missing, and is a gap. `record.ecg_files` keeps the name of the chain, and
+  `raw_metadata["chunks"]` gives the file used in `filepath`.
 - **SCP-ECG: incomplete Section 7.** A file whose Section 7 declares more
   measurement blocks than it stores no longer fails. The blocks that fit
   are read, the pacemaker spikes and the optional parts after them are

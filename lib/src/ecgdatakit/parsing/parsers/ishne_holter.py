@@ -151,6 +151,17 @@ class ISHNEHolterParser(Parser):
     FILE_EXTENSIONS = [".ecg"]
     PRIORITY = 10
 
+    def __init__(self, read_samples: bool = True) -> None:
+        """*read_samples*: ``False`` reads the header and the comments
+        only, not the samples. The record is the same except for the
+        samples: each lead has its settings and an empty ``samples``
+        array. ``recording.duration`` and
+        ``raw_metadata["samples_per_lead"]`` still give the length of
+        the recording, from the size of the file, and
+        ``raw_metadata["lead_fault_samples"]`` is ``None``.
+        """
+        self.read_samples = read_samples
+
     @staticmethod
     def can_parse(file_path: Path, header: bytes) -> bool:
         return header[:8] == _MAGIC_ECG
@@ -179,16 +190,19 @@ class ISHNEHolterParser(Parser):
             creation_date=_date(header, 144),
         )
 
-        signal = self._read_signal(filename, layout, lead_meta.nleads)
+        frames = self._count_frames(filename, layout, lead_meta.nleads)
+        signal = None
+        if self.read_samples:
+            signal = self._read_signal(filename, layout, lead_meta.nleads, frames)
         record.leads = self._build_leads(signal, lead_meta)
         # The base ISHNE .ecg format carries no median/representative beats
         record.representative_beats = []
-        self._finalize_recording(record, lead_meta)
+        record.recording.duration = datetime.timedelta(seconds=frames / lead_meta.sampling_rate)
 
         comments = self._read_variable_block(filename, layout)
         if comments:
             record.annotations["comments"] = comments
-        self._build_metadata(record, filename, header, layout, lead_meta, signal)
+        self._build_metadata(record, filename, header, layout, lead_meta, frames, signal)
         return record
 
     @staticmethod
@@ -315,10 +329,9 @@ class ISHNEHolterParser(Parser):
             sampling_rate=sampling_rate,
         )
 
-    def _read_signal(self, filename: str, layout: _Layout, nleads: int) -> np.ndarray:
-        # Mapped rather than read: each lead is copied out as float64 anyway,
-        # so the int16 bytes (hundreds of MB for a 24 h Holter) stay in the
-        # page cache instead of a private copy, and are not read twice
+    @staticmethod
+    def _count_frames(filename: str, layout: _Layout, nleads: int) -> int:
+        """Samples per lead the file holds, from its size: no sample is read."""
         n_bytes = os.path.getsize(filename) - layout.data_offset
         if n_bytes % 2:
             warnings.warn(
@@ -343,10 +356,19 @@ class ISHNEHolterParser(Parser):
             raise CorruptedFileError(
                 f"ISHNE file holds no complete sample frame for {nleads} leads"
             )
-        raw = np.memmap(filename, dtype="<i2", mode="r", offset=layout.data_offset, shape=(usable,))
-        return np.reshape(raw, (nleads, usable // nleads), order="F")
+        return usable // nleads
 
-    def _build_leads(self, signal: np.ndarray, meta: _LeadMeta) -> list[Lead]:
+    def _read_signal(self, filename: str, layout: _Layout, nleads: int,
+                     frames: int) -> np.ndarray:
+        # Mapped rather than read: each lead is copied out as float64 anyway,
+        # so the int16 bytes (hundreds of MB for a 24 h Holter) stay in the
+        # page cache instead of a private copy, and are not read twice
+        raw = np.memmap(filename, dtype="<i2", mode="r", offset=layout.data_offset,
+                        shape=(frames * nleads,))
+        return np.reshape(raw, (nleads, frames), order="F")
+
+    def _build_leads(self, signal: np.ndarray | None, meta: _LeadMeta) -> list[Lead]:
+        """One lead per stored lead. Without *signal*, the leads hold no samples."""
         leads: list[Lead] = []
         labels = unique_labels([self._lead_label(meta.spec[i], i) for i in range(meta.nleads)])
         for i in range(meta.nleads):
@@ -360,7 +382,8 @@ class ISHNEHolterParser(Parser):
             is_raw = derive_is_raw(resolution, 0.0, res_unit)
             leads.append(Lead(
                 label=labels[i],
-                samples=signal[i].astype(np.float64),
+                samples=(signal[i].astype(np.float64) if signal is not None
+                         else np.empty(0, dtype=np.float64)),
                 sampling_rate=meta.sampling_rate,
                 resolution=resolution,
                 resolution_unit=res_unit,
@@ -382,11 +405,6 @@ class ISHNEHolterParser(Parser):
             )
         return _LEAD_SPECS.get(code, f"Lead {index + 1}")
 
-    def _finalize_recording(self, record: ECGRecord, meta: _LeadMeta) -> None:
-        if record.leads:
-            n_samples = len(record.leads[0].samples)
-            record.recording.duration = datetime.timedelta(seconds=n_samples / meta.sampling_rate)
-
     def _read_variable_block(self, filename: str, layout: _Layout) -> str:
         # Free-text comments in the extended 256-char set, per spec
         if layout.var_block_size == 0:
@@ -403,7 +421,8 @@ class ISHNEHolterParser(Parser):
         header: bytes,
         layout: _Layout,
         meta: _LeadMeta,
-        signal: np.ndarray,
+        frames: int,
+        signal: np.ndarray | None,
     ) -> None:
         record.recording.acquisition.signal = SignalCharacteristics(
             sampling_rate=meta.sampling_rate,
@@ -420,13 +439,15 @@ class ISHNEHolterParser(Parser):
         raw["filepath"] = filename
         raw["var_block_size"] = layout.var_block_size
         raw["ecg_size"] = layout.ecg_size
-        raw["samples_per_lead"] = signal.shape[1]
+        raw["samples_per_lead"] = frames
         raw["checksum"] = layout.checksum
         raw["checksum_valid"] = layout.checksum_valid
         raw["lead_spec"] = meta.spec[: meta.nleads]
         raw["lead_quality"] = quality
         raw["lead_quality_desc"] = [_QUALITY_CODES.get(q, "") for q in quality]
-        raw["lead_fault_samples"] = [int(np.count_nonzero(row == _FAULT_SAMPLE)) for row in signal]
+        # Counting them needs the samples
+        raw["lead_fault_samples"] = None if signal is None else [
+            int(np.count_nonzero(row == _FAULT_SAMPLE)) for row in signal]
         raw["pacemaker_code"] = meta.pacemaker_code
         raw["recorder_type"] = _text(header, 232, 40)
         raw["proprietary"] = _text(header, 274, 80)
