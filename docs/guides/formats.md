@@ -66,18 +66,19 @@ Cardionics Holter recorders split a recording into ISHNE Holter files of a fixed
 
 What the parser reads:
 
-- **Chain.** One 276-byte record per numbered chunk, in recording order: the nominal chunk length, the time from the start of the recording to the start of the chunk, the time the record was written, and the file name of the chunk. The last record is named `End` and holds the length of the whole recording.
-- **Chunk times.** The first chunk runs from 0 to the start of the first listed chunk. Each listed chunk runs to the start of the next one, and the last one to `End`. A chain holding only an `End` record at 0 s is a recording stopped within its first second.
+- **Chain.** One 276-byte record per numbered chunk, in recording order: the nominal chunk length, the time from the start of the recording to the start of the chunk, the time the record was written, and the file name of the chunk. A record named `End` is written when the recording stops, and holds the length recorded so far. It is the last record, unless the recording was resumed (see below).
+- **Chunk times.** The first chunk runs from 0 to the start of the first listed chunk. Each listed chunk runs to the start of the next one, or to the `End` record that follows it. A chain holding only an `End` record at 0 s is a recording stopped within its first second.
+- **Chunk of no length.** A recording stopped as a new chunk starts leaves a last chunk that starts at the time of `End`. It is read as any chunk, and holds less than a second of samples.
 - **Signal.** Each chunk is read with `ISHNEHolterParser`, and the leads are joined in the order of the chain, not in the order of the file names. Patient, recording start, device and lead settings come from the first chunk, or from the first one that can be read (see below). The duration is that of all the samples.
 - **Chunk files.** They are looked up in the folder of the `.chn` file, whatever their case. A folder stored in the chain is ignored.
 - **Chunk files named with `-` for `_`.** A chunk that is not found is looked up with `-` for `_`, and `_` for `-`, in its name: `090917082106ABC-DE_1.ecg` for `090917082106ABC_DE_1.ecg`. The file is used if it is the only one of the folder with that name, otherwise the chunk is missing (see below). A `UserWarning` gives the number of chunks read that way. `record.ecg_files` and the `name` of `raw_metadata["chunks"]` keep the name of the chain, `filepath` gives the file used.
 
 Checks:
 
-- A chunk listed twice, a chunk of another patient, a chunk whose leads, sampling rate or scale differ from the first one that can be read, or chunk times that do not increase raise `CorruptedFileError`.
+- A chunk listed twice, a chunk of another patient, a chunk whose leads, sampling rate or scale differ from the first one that can be read, or chunk times that go back raise `CorruptedFileError`.
 - The samples of each chunk must last as long as the chunk in the chain (its end minus its start), and the samples of all the chunks as long as the recording given by `End`, within 1 s since the chain stores whole seconds. Otherwise the leads would not match the chain times, and `CorruptedFileError` is raised with the chunks that differ.
 - A chunk whose header start time is neither the start of the recording nor the end of the previous chunks issues a `UserWarning`.
-- A chain without an `End` record issues a `UserWarning`. The last chunk and the total length are then not checked.
+- A chain that does not end with an `End` record issues a `UserWarning`. The last chunk and the total length are then not checked.
 - Warnings and errors raised while reading a chunk name the chunk.
 
 Chunks that cannot be read, or are missing:
@@ -90,6 +91,28 @@ Chunks that cannot be read, or are missing:
 - **Gap length.** A gap longer than the chunk length of the chain raises `CorruptedFileError`: the chain times are then wrong.
 - **Other chunks.** They are checked as usual.
 - If no chunk can be read, `CorruptedFileError` is raised. This includes a chain whose chunks are all missing.
+
+Recordings stopped and resumed:
+
+- **Stop.** The recorder can stop a recording and resume it in the same chain. The `End` record of the stop is then followed by the record of the next chunk, which starts at the time of that `End` record, and the chain ends with another `End` record. All the chunks are read. Several stops are read the same way.
+- **Pause.** The times of the chain count recorded time, not the time the recording is stopped. That time is known from the write times of the records: from the writing of the `End` record to the writing of the record of the chunk that resumes. It is filled with NaN in every lead, so the samples after it keep their time. A `UserWarning` gives the number of stops and the time stopped.
+- **Where the pauses are.** A pause belongs to no chunk: in `record.ecg_files`, the chunk that resumes starts after the end of the previous one. `raw_metadata["pauses"]` lists the pauses (see below), and is empty for a recording that was not stopped. `record.recording.duration` counts the pauses.
+- **Pause of unknown length.** If a write time is missing, if the chunk that resumes was written before the `End` record, or more than 24 hours after it, the pause is not known. It is left out with a `UserWarning`, and the samples follow without a gap. Its `seconds` is `None` in `raw_metadata["pauses"]`.
+- **Records that do not continue the recording.** Records after an `End` record are ignored, with a `UserWarning` that gives the reason, when they are not a resumption: a record that is not an ISHNE file, a chunk that does not start at the time of the `End` record, or times that go back.
+
+To find the short runs of a recording that was stopped, such as a false start before the real recording:
+
+```python
+runs, length = [], 0
+resumes = {pause["before"] for pause in record.raw_metadata["pauses"]}
+for f in record.ecg_files:
+    if f.name in resumes:
+        runs.append(length)
+        length = 0
+    length += f.samples
+runs.append(length)
+seconds = [n / record.leads[0].sampling_rate for n in runs]
+```
 
 To know if a recording has gaps:
 
@@ -111,7 +134,7 @@ for chunk in record.raw_metadata["chunks"]:
 
 `record.ecg_files` lists the chunks in order, as {class}`~ecgdatakit.models.ECGFile` entries: file name, start and end in the recording (from the chain times, or from the samples for the last chunk of a chain without `End`), number of samples, and `error`. `error` is empty for a chunk that was read. Otherwise it gives the reason, and `samples` is the length of the gap. The first chunk starts at `record.recording.date`.
 
-`raw_metadata["chunks"]` gives more detail on each chunk. Each entry gives the chunk file (`name`, `filepath`), the index of its first sample in the joined leads (`first_sample`), its number of samples (`samples`), why it could not be read (`error`, `None` for a chunk that was read), its start time from its ISHNE header (`start`), its times in the chain (`start_s`, `end_s`, in seconds from the start of the recording), the values of its chain record (`nominal_s`, `written_at`), `listed` (`False` for the first chunk, which has no record, so its `nominal_s` and `written_at` are `None`), its own annotations (`annotations`) and its own `raw_metadata` (`ishne`). For a chunk that could not be read, `start` is `None`, and `annotations` and `ishne` are empty. For a missing chunk, `filepath` is `None` too. `raw_metadata["end_record"]`, `raw_metadata["end_elapsed_s"]` and `raw_metadata["end_written_at"]` describe the `End` record. `raw_metadata["start_inferred_from"]` names the chunk that gave the start of the recording if the first chunk could not be read, and is `None` otherwise.
+`raw_metadata["chunks"]` gives more detail on each chunk. Each entry gives the chunk file (`name`, `filepath`), the index of its first sample in the joined leads (`first_sample`), its number of samples (`samples`), why it could not be read (`error`, `None` for a chunk that was read), its start time from its ISHNE header (`start`), its times in the chain (`start_s`, `end_s`, in seconds of recorded time, which do not count the pauses), the values of its chain record (`nominal_s`, `written_at`), `listed` (`False` for the first chunk, which has no record, so its `nominal_s` and `written_at` are `None`), its own annotations (`annotations`) and its own `raw_metadata` (`ishne`). For a chunk that could not be read, `start` is `None`, and `annotations` and `ishne` are empty. For a missing chunk, `filepath` is `None` too. `raw_metadata["end_record"]`, `raw_metadata["end_elapsed_s"]` and `raw_metadata["end_written_at"]` describe the `End` record that ends the chain. `raw_metadata["pauses"]` has one entry per stop that was resumed: the chunk that resumes (`before`), the recorded time at the stop (`elapsed_s`), the length of the pause (`seconds`, `None` if it is not known), the index of its first sample in the joined leads and its number of samples (`first_sample`, `samples`), and the write times it is taken from (`stopped_at`, `resumed_at`). `raw_metadata["start_inferred_from"]` names the chunk that gave the start of the recording if the first chunk could not be read, and is `None` otherwise.
 
 ```python
 from ecgdatakit import FileParser

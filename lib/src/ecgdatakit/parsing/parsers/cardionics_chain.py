@@ -12,11 +12,14 @@ adds a record to the ``.chn`` file.
 * Bytes 8 to 21: time the record was written, seven unsigned 16-bit
   values: day, month, year, hour, minute, second, millisecond.
 * Bytes 22 to 275: file name of the chunk, ended by a NUL.
-* The last record is named ``End``. Its time is the length of the whole
-  recording. The bytes after its name are not data.
+* A record named ``End`` is written when the recording stops. Its time is
+  the length recorded so far. The bytes after its name are not data.
+* The recording can resume after an ``End`` record: the next record then
+  starts a chunk at the time of that ``End`` record. The times of the
+  chain count recorded time, not the time the recording is stopped.
 
 A chunk lasts from its start to the start of the next one, or to the
-``End`` record for the last chunk. Each chunk is read with
+``End`` record that follows it. Each chunk is read with
 :class:`ISHNEHolterParser`, and the leads of the chunks are joined in the
 order of the chain. The samples of each chunk, and of all the chunks
 together, must last as long as the chain says, within 1 s since the chain
@@ -26,6 +29,10 @@ A chunk that cannot be read, or whose file is missing, is a gap: its samples
 are NaN, for the time the chain gives it, so the next samples keep their
 time. If the first chunk cannot be read, the start of the recording is taken
 from the other chunks.
+
+The time a recording is stopped before it resumes is a gap too. Its length
+is the time between the writing of the ``End`` record and of the record of
+the chunk that resumes.
 
 With ``read_samples=False`` only the header of each chunk is read. The
 chain is checked the same way, from the number of samples each file holds,
@@ -64,6 +71,8 @@ _TOLERANCE_S = 2.0
 _LENGTH_TOLERANCE_MS = 1000
 # A chain record is written a few seconds after its chunk starts
 _WRITE_TOLERANCE_S = 60.0
+# Longest time a recording can be stopped before it resumes. Past it the write times are wrong
+_MAX_PAUSE_S = 86400.0
 
 # Lead fields that must match between chunks for their samples to be joined
 _LEAD_FIELDS = ("label", "sampling_rate", "resolution", "resolution_unit", "offset",
@@ -89,6 +98,10 @@ class _Segment:
     nominal_s: int | None
     written_at: datetime | None
     listed: bool
+    # True if the recording had stopped before the chunk, which resumes it
+    resumed: bool = False
+    # When the End record of that stop was written
+    stopped_at: datetime | None = None
 
 
 @dataclass
@@ -103,6 +116,10 @@ class _Chunk:
     # Why the file cannot be read, and the error raised if no chunk can be
     error: str = ""
     failure: ECGDataKitError | None = None
+    # Time the recording was stopped before the chunk: in samples per lead, and in
+    # seconds (None if the chunk does not resume the recording, or the time is not known)
+    pause: int = 0
+    pause_s: float | None = None
 
 
 def _separator_key(name: str) -> str:
@@ -161,6 +178,42 @@ def _read_entry(data: bytes, offset: int) -> _Entry:
     # Only the file name is used, a stored folder is ignored
     name = re.split(r"[\\/]", name.decode("latin-1").strip())[-1]
     return _Entry(nominal_s, elapsed_s, written_at, name)
+
+
+def _is_end(entry: _Entry) -> bool:
+    return entry.name.lower() == _END
+
+
+def _resumption_fault(records: list[_Entry]) -> str | None:
+    """Why the records after an End record do not continue the recording, None if they do.
+
+    *records* starts with that End record. The recording resumes at the
+    time it stopped, and its times do not go back.
+    """
+    for before, entry in itertools.pairwise(records):
+        if not _is_end(entry) and not entry.name.lower().endswith(_CHUNK_EXT):
+            return f"{entry.name!r} is not an ISHNE {_CHUNK_EXT} file"
+        if _is_end(before) and entry.elapsed_s != before.elapsed_s:
+            return (f"{entry.name} is at {entry.elapsed_s} s, the recording stopped at "
+                    f"{before.elapsed_s} s")
+        if entry.elapsed_s < before.elapsed_s:
+            return f"{entry.name} is at {entry.elapsed_s} s, after {before.elapsed_s} s"
+    return None
+
+
+def _starts(chunks: list[_Chunk]) -> list[int]:
+    """Index of the first sample of each chunk in the recording, pauses included."""
+    starts, position = [], 0
+    for chunk in chunks:
+        position += chunk.pause
+        starts.append(position)
+        position += chunk.samples
+    return starts
+
+
+def _paused(chunks: list[_Chunk]) -> list[int]:
+    """Samples of the pauses up to each chunk, its own included."""
+    return list(itertools.accumulate(chunk.pause for chunk in chunks))
 
 
 def _rate(chunks: list[_Chunk]) -> int:
@@ -240,6 +293,7 @@ class CardionicsChainParser(Parser):
             chunk.failure = None
         reference = self._check_chunks(path, chunks)
         self._size_gaps(path, chunks, end)
+        self._size_pauses(path, chunks)
         self._check_duration(path, chunks)
         start, source = self._recording_start(path, chunks, end)
         self._check_timeline(path, chunks, start)
@@ -258,50 +312,58 @@ class CardionicsChainParser(Parser):
             )
         records = [_read_entry(data, offset)
                    for offset in range(0, len(data) - _RECORD + 1, _RECORD)]
-        entries: list[_Entry] = []
-        end = None
-        for index, entry in enumerate(records):
-            if entry.name.lower() == _END:
-                end = entry
-                if index + 1 < len(records):
-                    warnings.warn(
-                        f"Cardionics chain: {len(records) - index - 1} record(s) after "
-                        f"the End record of {path.name} ignored",
-                        stacklevel=3,
-                    )
-                break
-            entries.append(entry)
-        if end is None:
-            warnings.warn(
-                f"Cardionics chain: {path.name} has no End record, the recording "
-                "may be incomplete",
-                stacklevel=3,
-            )
-        for entry in entries:
-            if not entry.name.lower().endswith(_CHUNK_EXT):
+        stop = next((i for i, entry in enumerate(records) if _is_end(entry)), None)
+        if stop is not None and stop + 1 < len(records):
+            # The recording resumes after an End record, unless what follows is not its continuation
+            fault = _resumption_fault(records[stop:])
+            if fault is not None:
+                warnings.warn(
+                    f"Cardionics chain: {len(records) - stop - 1} record(s) after the End "
+                    f"record of {path.name} do not continue the recording ({fault}), ignored",
+                    stacklevel=3,
+                )
+                records = records[:stop + 1]
+        for entry in records:
+            if not _is_end(entry) and not entry.name.lower().endswith(_CHUNK_EXT):
                 raise CorruptedFileError(
                     f"Cardionics chain: {path.name} lists {entry.name!r}, not an ISHNE "
                     f"{_CHUNK_EXT} file"
                 )
+        bounds = [0] + [entry.elapsed_s for entry in records]
+        if any(b < a for a, b in itertools.pairwise(bounds)):
+            raise CorruptedFileError(
+                f"Cardionics chain: times of {path.name} decrease: {bounds[1:]}"
+            )
 
         # The first chunk is not listed: it has the name of the chain
-        first = path.stem + _CHUNK_EXT
-        names = [first.lower()] + [entry.name.lower() for entry in entries]
+        segments = [_Segment(path.stem + _CHUNK_EXT, 0, None, None, None, False)]
+        # End record of the stop the recording is in, None while it records
+        end: _Entry | None = None
+        for entry in records:
+            if _is_end(entry):
+                # An End record after another one says nothing more
+                if end is None:
+                    segments[-1].end_s = entry.elapsed_s
+                    end = entry
+                continue
+            segment = _Segment(entry.name, entry.elapsed_s, None, entry.nominal_s,
+                               entry.written_at, True)
+            if end is None:
+                segments[-1].end_s = entry.elapsed_s
+            else:
+                segment.resumed, segment.stopped_at = True, end.written_at
+                end = None
+            segments.append(segment)
+        names = [segment.name.lower() for segment in segments]
         if len(set(names)) != len(names):
             raise CorruptedFileError(f"Cardionics chain: {path.name} lists a chunk twice")
-        starts = [0] + [entry.elapsed_s for entry in entries]
-        bounds = starts + ([end.elapsed_s] if end is not None else [])
-        # End at 0 s alone: a recording stopped within its first second
-        if bounds != [0, 0] and any(b <= a for a, b in itertools.pairwise(bounds)):
-            raise CorruptedFileError(
-                f"Cardionics chain: times of {path.name} do not increase: {bounds[1:]}"
+        if end is None:
+            missing = ("has no End record" if stop is None
+                       else "has no End record after its last chunk")
+            warnings.warn(
+                f"Cardionics chain: {path.name} {missing}, the recording may be incomplete",
+                stacklevel=3,
             )
-        segments = [_Segment(first, 0, None, None, None, False)] + [
-            _Segment(e.name, e.elapsed_s, None, e.nominal_s, e.written_at, True)
-            for e in entries
-        ]
-        for segment, stop in zip(segments, bounds[1:]):
-            segment.end_s = stop
         return segments, end
 
     @staticmethod
@@ -437,6 +499,44 @@ class CardionicsChainParser(Parser):
             )
 
     @staticmethod
+    def _size_pauses(chain: Path, chunks: list[_Chunk]) -> None:
+        """Set the length of the pause before each chunk that resumes the recording.
+
+        The chain counts recorded time, so the pause is known from the write
+        times only: from the End record to the record of the chunk that
+        resumes. A pause that they do not give is left out, with a warning.
+        """
+        rate = _rate(chunks)
+        known: list[float] = []
+        unknown: list[str] = []
+        for chunk in chunks:
+            segment = chunk.segment
+            if not segment.resumed:
+                continue
+            seconds = None
+            if segment.written_at is not None and segment.stopped_at is not None:
+                seconds = (segment.written_at - segment.stopped_at).total_seconds()
+            if seconds is None or not 0 <= seconds <= _MAX_PAUSE_S:
+                unknown.append(segment.name)
+                continue
+            chunk.pause, chunk.pause_s = round(seconds * rate), seconds
+            known.append(seconds)
+        if known:
+            warnings.warn(
+                f"Cardionics chain: the recording of {chain.name} stops and resumes "
+                f"{len(known)} time(s), the {sum(known):.1f} s it is stopped are filled "
+                "with NaN",
+                stacklevel=3,
+            )
+        if unknown:
+            warnings.warn(
+                f"Cardionics chain: the recording of {chain.name} stops before "
+                f"{', '.join(unknown)} and the write times of the chain do not tell for how "
+                "long, the samples follow without a gap",
+                stacklevel=3,
+            )
+
+    @staticmethod
     def _recording_start(chain: Path, chunks: list[_Chunk],
                          end: _Entry | None) -> tuple[datetime | None, _Chunk | None]:
         """Start of the recording, and the chunk it is taken from if not the first.
@@ -452,12 +552,10 @@ class CardionicsChainParser(Parser):
         rate = _rate(chunks)
         # Chunk, header time, and header time minus the time before the chunk
         dated: list[tuple[_Chunk, datetime, datetime]] = []
-        before = 0
-        for chunk in chunks:
+        for chunk, before in zip(chunks, _starts(chunks)):
             date = chunk.record.recording.date if chunk.record is not None else None
             if date is not None:
                 dated.append((chunk, date, date - timedelta(seconds=before / rate)))
-            before += chunk.samples
         unknown = (f"Cardionics chain: the first chunk of {chain.name} cannot be read and "
                    "the other chunks do not tell the start of the recording, it is not known")
         if not dated:
@@ -473,9 +571,12 @@ class CardionicsChainParser(Parser):
         elif len(dated) > 1 and agree([d[2] for d in dated]):
             start = own
         else:
-            entries = [(c.segment.written_at, c.segment.start_s) for c in chunks]
+            # The chain times do not count the pauses, the write times do
+            paused = [p / rate for p in _paused(chunks)]
+            entries = [(c.segment.written_at, c.segment.start_s + p)
+                       for c, p in zip(chunks, paused)]
             if end is not None:
-                entries.append((end.written_at, end.elapsed_s))
+                entries.append((end.written_at, end.elapsed_s + paused[-1]))
             written = [at - timedelta(seconds=s) for at, s in entries if at is not None]
             away = [abs((t - written[0]).total_seconds()) if written else math.inf
                     for t in (same, own)]
@@ -500,8 +601,7 @@ class CardionicsChainParser(Parser):
         """
         rate = _rate(chunks)
         starts: list[str] = []
-        before = 0
-        for chunk in chunks:
+        for chunk, before in zip(chunks, _starts(chunks)):
             segment = chunk.segment
             date = chunk.record.recording.date if chunk.record is not None else None
             if origin is not None and date is not None:
@@ -509,7 +609,6 @@ class CardionicsChainParser(Parser):
                 if all(abs((date - t).total_seconds()) > _TOLERANCE_S for t in (origin, follows)):
                     starts.append(f"{segment.name} starts at {date:%H:%M:%S}, expected "
                                   f"{origin:%H:%M:%S} or {follows:%H:%M:%S}")
-            before += chunk.samples
         if starts:
             warnings.warn(
                 f"Cardionics chain: chunk start times of {chain.name} do not match the "
@@ -519,7 +618,11 @@ class CardionicsChainParser(Parser):
 
     @staticmethod
     def _join_samples(chunks: list[_Chunk], templates: list) -> list:
-        """Leads of the recording: the samples of the chunks, joined in order."""
+        """Leads of the recording: the samples of the chunks, joined in order.
+
+        NaN stands for an unreadable chunk, and for the time the recording
+        is stopped before a chunk.
+        """
         # None for an unreadable chunk, replaced by NaN below
         parts = [[c.record.leads[i].samples if c.record is not None else None for c in chunks]
                  for i in range(len(templates))]
@@ -530,8 +633,12 @@ class CardionicsChainParser(Parser):
         leads = []
         for i in range(len(templates)):
             template, templates[i] = templates[i], None
-            samples = np.concatenate([np.full(c.samples, np.nan) if part is None else part
-                                      for c, part in zip(chunks, parts[i])])
+            pieces = []
+            for c, part in zip(chunks, parts[i]):
+                if c.pause:
+                    pieces.append(np.full(c.pause, np.nan))
+                pieces.append(np.full(c.samples, np.nan) if part is None else part)
+            samples = np.concatenate(pieces)
             leads.append(dataclasses.replace(template, samples=samples))
             parts[i] = []
         return leads
@@ -546,7 +653,7 @@ class CardionicsChainParser(Parser):
         leads = cls._join_samples(chunks, list(first.leads)) if read_samples else list(first.leads)
 
         rate = leads[0].sampling_rate
-        total = sum(c.samples for c in chunks)
+        total = sum(c.pause + c.samples for c in chunks)
         record = ECGRecord(source_format="cardionics_chain")
         record.patient = first.patient
         # Copied, so the chunk keeps its own header time
@@ -558,16 +665,29 @@ class CardionicsChainParser(Parser):
         record.annotations = dict(first.annotations)
 
         chunk_meta = []
-        position = 0
-        for c in chunks:
+        pauses = []
+        for c, position, paused in zip(chunks, _starts(chunks), _paused(chunks)):
             segment = c.segment
             end_s: float | None = segment.end_s
             if end_s is None and c.record is not None:
                 end_s = segment.start_s + c.samples / rate
+            # The chain times count recorded time: the pauses before the chunk are added
+            shift = paused / rate
+            if segment.resumed:
+                pauses.append({
+                    "before": segment.name,
+                    "elapsed_s": segment.start_s,
+                    "seconds": c.pause_s,
+                    "first_sample": position - c.pause,
+                    "samples": c.pause,
+                    "stopped_at": segment.stopped_at,
+                    "resumed_at": segment.written_at,
+                })
             record.ecg_files.append(ECGFile(
                 name=segment.name,
-                start=origin + timedelta(seconds=segment.start_s) if origin else None,
-                end=origin + timedelta(seconds=end_s) if origin and end_s is not None else None,
+                start=origin + timedelta(seconds=segment.start_s + shift) if origin else None,
+                end=(origin + timedelta(seconds=end_s + shift)
+                     if origin and end_s is not None else None),
                 samples=c.samples,
                 error=c.error,
             ))
@@ -586,10 +706,10 @@ class CardionicsChainParser(Parser):
                 "annotations": c.record.annotations if c.record is not None else {},
                 "ishne": c.record.raw_metadata if c.record is not None else {},
             })
-            position += c.samples
         raw = record.raw_metadata
         raw["filepath"] = str(chain)
         raw["chunks"] = chunk_meta
+        raw["pauses"] = pauses
         raw["start_inferred_from"] = source.segment.name if source is not None else None
         raw["end_record"] = end is not None
         raw["end_elapsed_s"] = end.elapsed_s if end is not None else None

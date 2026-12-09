@@ -894,9 +894,11 @@ class ECGRecord:
     """Files that hold the samples, in recording order, when the record is
     split into several files (Cardionics Holter chain). The leads join the
     samples of these files in this order. An unreadable or missing file has its
-    ``error`` set and NaN samples. The list is the same when the record
-    is read without its samples (``read_samples=False``). Empty for a
-    record read from a single file."""
+    ``error`` set and NaN samples. The leads also hold NaN for the time a
+    recording is stopped between two files, which belongs to no file: the
+    next file then starts after the end of the previous one. The list is
+    the same when the record is read without its samples
+    (``read_samples=False``). Empty for a record read from a single file."""
 
     @property
     def median_beats(self) -> list[Lead]:

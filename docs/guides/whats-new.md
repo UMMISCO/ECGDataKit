@@ -113,6 +113,22 @@ needs the new names.
   warning gives the number of files read that way. Otherwise the file is
   missing, and is a gap. `record.ecg_files` keeps the name of the chain, and
   `raw_metadata["chunks"]` gives the file used in `filepath`.
+- **Cardionics Holter chain: recordings stopped and resumed.** A recorder
+  can stop a recording and resume it in the same chain: its `End` record
+  is then followed by more files. Only the files before the first `End`
+  record were read, and the rest was ignored with a warning. All the files
+  are now read. The time the recording is stopped is not counted by the
+  chain. It is taken from the write times of the records, and filled with
+  NaN so that the samples after it keep their time. A warning gives the
+  number of stops and the time stopped, and `raw_metadata["pauses"]`
+  lists the pauses. A pause that the write times do not give is left out,
+  with a warning. Records after an `End` record that do not continue the
+  recording are still ignored, with a warning that gives the reason.
+- **Cardionics Holter chain: recording stopped as a file starts.** A
+  chain whose `End` record has the time of the start of its last file,
+  or that lists two files at the same time, raised `CorruptedFileError`
+  ("times do not increase"). It is now read: such a file holds less than
+  a second of samples. Times that go back still raise.
 - **SCP-ECG: incomplete Section 7.** A file whose Section 7 declares more
   measurement blocks than it stores no longer fails. The blocks that fit
   are read, the pacemaker spikes and the optional parts after them are

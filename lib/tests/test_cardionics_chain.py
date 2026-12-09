@@ -198,6 +198,7 @@ class TestRecorderChain:
         assert [c["start"] for c in chunks] == [START] * 3
         assert [c["error"] for c in chunks] == [None] * 3
         assert raw["start_inferred_from"] is None
+        assert raw["pauses"] == []
         assert [c["written_at"] for c in chunks] == [
             None,
             datetime(2009, 9, 17, 8, 36, 18, 515000),
@@ -415,7 +416,7 @@ class TestChunkNames:
     def test_end_at_zero_after_listed_chunks(self, tmp_path: Path):
         end = chain_record(900, 0, (17, 9, 2009, 8, 21, 6, 0), "End")
         chain = recorder_chain()[:276] + end
-        with pytest.raises(CorruptedFileError, match=r"do not increase: \[900, 0\]"):
+        with pytest.raises(CorruptedFileError, match=r"decrease: \[900, 0\]"):
             parse(write_recording(tmp_path, seconds=(900, 900), chain=chain))
 
 
@@ -462,12 +463,15 @@ class TestTimeline:
         assert other == [(f"Cardionics chain: {PREFIX}.chn ends with 10 bytes that do not "
                           "form a whole record, ignored")]
 
-    def test_records_after_end_ignored(self, tmp_path: Path):
+    def test_records_after_end_that_do_not_continue_are_ignored(self, tmp_path: Path):
         extra = chain_record(900, 2700, (17, 9, 2009, 9, 0, 0, 0), f"{PREFIX}_3.ecg")
         record, other = parse(write_recording(tmp_path, chain=recorder_chain() + extra))
         assert other == [(f"Cardionics chain: 1 record(s) after the End record of "
-                          f"{PREFIX}.chn ignored")]
+                          f"{PREFIX}.chn do not continue the recording ({PREFIX}_3.ecg is "
+                          "at 2700 s, the recording stopped at 1951 s), ignored")]
         assert len(record.raw_metadata["chunks"]) == 3
+        assert record.raw_metadata["pauses"] == []
+        assert record.raw_metadata["end_elapsed_s"] == 1951
 
     def test_chunk_warnings_name_the_chunk(self, tmp_path: Path):
         path = write_recording(tmp_path)
@@ -528,18 +532,18 @@ class TestErrors:
                                  "its chunks last 1951000 ms"):
             parse(write_recording(tmp_path, seconds=(900.9, 900.9, 151.9)))
 
-    def test_times_must_increase(self, tmp_path: Path):
+    def test_times_must_not_decrease(self, tmp_path: Path):
         chain = (chain_record(900, 1800, (1, 1, 2020, 0, 15, 0, 0), f"{PREFIX}_1.ecg")
                  + chain_record(900, 900, (1, 1, 2020, 0, 30, 0, 0), f"{PREFIX}_2.ecg")
                  + END_RECORD)
-        with pytest.raises(CorruptedFileError, match="do not increase"):
+        with pytest.raises(CorruptedFileError, match=r"decrease: \[1800, 900, 1951\]"):
             parse(write_recording(tmp_path, chain=chain))
 
     def test_end_before_last_chunk_start(self, tmp_path: Path):
         end = bytearray(END_RECORD)
         struct.pack_into("<I", end, 4, 1700)
         chain = recorder_chain()[:2 * 276] + bytes(end)
-        with pytest.raises(CorruptedFileError, match=r"do not increase: \[900, 1800, 1700\]"):
+        with pytest.raises(CorruptedFileError, match=r"decrease: \[900, 1800, 1700\]"):
             parse(write_recording(tmp_path, chain=chain))
 
     def test_chunk_listed_twice(self, tmp_path: Path):
@@ -1310,6 +1314,280 @@ def gap_and_short_chunk(tmp_path: Path) -> Path:
     return path
 
 
+def end_record(elapsed: int, written: tuple) -> bytes:
+    return chain_record(900, elapsed, written, "End")
+
+
+# A recording stopped after 18 s and resumed 53.5 s later, for 1000 s more
+PAUSE_WARNING = (f"Cardionics chain: the recording of {PREFIX}.chn stops and resumes 1 time(s), "
+                 "the 53.5 s it is stopped are filled with NaN")
+
+
+def false_start_chain(resumed: tuple = (17, 9, 2009, 8, 22, 17, 500)) -> bytes:
+    return (end_record(18, (17, 9, 2009, 8, 21, 24, 0))
+            + chain_record(900, 18, resumed, f"{PREFIX}_1.ecg")
+            + chain_record(900, 918, (17, 9, 2009, 8, 37, 17, 500), f"{PREFIX}_2.ecg")
+            + end_record(1018, (17, 9, 2009, 8, 38, 57, 500)))
+
+
+def false_start(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(18, 900, 100), chain=false_start_chain())
+
+
+def false_start_chunk_starts(tmp_path: Path) -> Path:
+    """Each chunk header holds the start of its chunk, which comes after the pause."""
+    path = false_start(tmp_path)
+    for name, first, samples, after in ((f"{PREFIX}_1.ecg", 180, 9000, 71.5),
+                                        (f"{PREFIX}_2.ecg", 9180, 1000, 971.5)):
+        (tmp_path / name).write_bytes(ishne_chunk(first, samples, START + timedelta(seconds=after)))
+    return path
+
+
+def stopped_as_a_chunk_starts(tmp_path: Path) -> Path:
+    """End written at the time the last chunk starts: that chunk holds almost nothing."""
+    chain = recorder_chain()[:2 * 276] + end_record(1800, (17, 9, 2009, 8, 51, 18, 600))
+    return write_recording(tmp_path, seconds=(900, 900, 0.1), chain=chain)
+
+
+def stops_in_a_row(tmp_path: Path) -> Path:
+    """Stops and short restarts: two End records in a row, and a chunk of no length."""
+    chain = (end_record(356, (17, 9, 2009, 8, 27, 8, 0))
+             + chain_record(900, 356, (17, 9, 2009, 8, 27, 10, 0), f"{PREFIX}_1.ecg")
+             + end_record(360, (17, 9, 2009, 8, 27, 14, 0))
+             + chain_record(900, 360, (17, 9, 2009, 8, 27, 19, 0), f"{PREFIX}_2.ecg")
+             + end_record(365, (17, 9, 2009, 8, 27, 24, 0))
+             + end_record(365, (17, 9, 2009, 8, 27, 26, 0))
+             + chain_record(900, 365, (17, 9, 2009, 8, 27, 27, 500), f"{PREFIX}_3.ecg")
+             + chain_record(900, 365, (17, 9, 2009, 8, 27, 27, 700), f"{PREFIX}_4.ecg")
+             + end_record(368, (17, 9, 2009, 8, 27, 30, 700)))
+    return write_recording(tmp_path, seconds=(356, 4, 5, 0.2, 3), chain=chain)
+
+
+def resumed_without_end_record(tmp_path: Path) -> Path:
+    return write_recording(tmp_path, seconds=(18, 900, 40), chain=false_start_chain()[:3 * 276])
+
+
+def pause_of_unknown_length(tmp_path: Path) -> Path:
+    """The record of the chunk that resumes is written before the End record."""
+    chain = false_start_chain(resumed=(17, 9, 2009, 8, 21, 20, 0))
+    return write_recording(tmp_path, seconds=(18, 900, 100), chain=chain)
+
+
+def gap_after_a_pause(tmp_path: Path) -> Path:
+    path = false_start(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}_1.ecg")
+    return path
+
+
+def false_start_that_cannot_be_read(tmp_path: Path) -> Path:
+    path = false_start(tmp_path)
+    overwrite_start(tmp_path / f"{PREFIX}.ecg", size=600)
+    return path
+
+
+def with_pauses(samples: np.ndarray, pauses: list[tuple[int, int]]) -> np.ndarray:
+    """*samples* with *count* NaN before the sample *index*, for each (index, count)."""
+    where = np.repeat([index for index, _ in pauses], [count for _, count in pauses])
+    return np.insert(samples, where, np.nan)
+
+
+class TestStoppedAndResumed:
+    """An End record is a stop: the recording can resume in the same chain."""
+
+    def test_samples_keep_their_time(self, tmp_path: Path):
+        record, other = parse(false_start(tmp_path))
+        assert other == [PAUSE_WARNING]
+        expected = with_pauses(expected_ramp(1018), [(180, 535)])
+        np.testing.assert_array_equal(record.leads[0].samples, expected)
+        np.testing.assert_array_equal(record.leads[1].samples, -expected)
+        assert record.recording.date == START
+        assert record.recording.duration == timedelta(seconds=1071.5)
+
+    def test_ecg_files_and_metadata(self, tmp_path: Path):
+        record, _ = parse(false_start(tmp_path))
+        resumed = START + timedelta(seconds=71.5)
+        assert [(f.name, f.start, f.end, f.samples, f.error) for f in record.ecg_files] == [
+            (f"{PREFIX}.ecg", START, START + timedelta(seconds=18), 180, ""),
+            (f"{PREFIX}_1.ecg", resumed, resumed + timedelta(seconds=900), 9000, ""),
+            (f"{PREFIX}_2.ecg", resumed + timedelta(seconds=900),
+             resumed + timedelta(seconds=1000), 1000, ""),
+        ]
+        raw = record.raw_metadata
+        assert [c["first_sample"] for c in raw["chunks"]] == [0, 715, 9715]
+        # The chain times count recorded time, not the pause
+        assert [(c["start_s"], c["end_s"]) for c in raw["chunks"]] == [
+            (0, 18), (18, 918), (918, 1018)]
+        assert raw["pauses"] == [{
+            "before": f"{PREFIX}_1.ecg",
+            "elapsed_s": 18,
+            "seconds": 53.5,
+            "first_sample": 180,
+            "samples": 535,
+            "stopped_at": datetime(2009, 9, 17, 8, 21, 24),
+            "resumed_at": datetime(2009, 9, 17, 8, 22, 17, 500000),
+        }]
+        assert raw["end_record"] is True
+        assert raw["end_elapsed_s"] == 1018
+        assert raw["end_written_at"] == datetime(2009, 9, 17, 8, 38, 57, 500000)
+        paused = sum(pause["samples"] for pause in raw["pauses"])
+        assert sum(f.samples for f in record.ecg_files) + paused == len(record.leads[0].samples)
+
+    def test_chunk_headers_with_their_own_start(self, tmp_path: Path):
+        record, other = parse(false_start_chunk_starts(tmp_path))
+        assert other == [PAUSE_WARNING]
+        assert record.recording.duration == timedelta(seconds=1071.5)
+
+    def test_chunk_header_that_does_not_count_the_pause_warns(self, tmp_path: Path):
+        path = false_start(tmp_path)
+        (tmp_path / f"{PREFIX}_1.ecg").write_bytes(
+            ishne_chunk(180, 9000, START + timedelta(seconds=18)))
+        _, other = parse(path)
+        assert other[0] == PAUSE_WARNING
+        assert len(other) == 2
+        assert f"{PREFIX}_1.ecg starts at 08:21:24, expected 08:21:06 or 08:22:17" in other[1]
+
+    def test_stopped_as_a_chunk_starts(self, tmp_path: Path):
+        record, other = parse(stopped_as_a_chunk_starts(tmp_path))
+        assert other == []
+        assert [(f.name, f.samples) for f in record.ecg_files] == [
+            (f"{PREFIX}.ecg", 9000), (f"{PREFIX}_1.ecg", 9000), (f"{PREFIX}_2.ecg", 1)]
+        assert record.ecg_files[-1].start == record.ecg_files[-1].end
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1800.1))
+        assert record.raw_metadata["pauses"] == []
+
+    def test_stopped_as_a_chunk_starts_and_no_sample_written(self, tmp_path: Path):
+        path = stopped_as_a_chunk_starts(tmp_path)
+        (tmp_path / f"{PREFIX}_2.ecg").write_bytes(ishne_chunk(18000, 0, START))
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}_2.ecg", 0,
+                                     "ISHNE file holds no complete sample frame for 2 leads")]
+        assert [f.samples for f in record.ecg_files] == [9000, 9000, 0]
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1800))
+
+    def test_chunk_of_no_length_must_hold_no_more_than_a_second(self, tmp_path: Path):
+        chain = recorder_chain()[:2 * 276] + end_record(1800, (17, 9, 2009, 8, 51, 18, 600))
+        with pytest.raises(CorruptedFileError,
+                           match=f"{PREFIX}_2.ecg lasts 151000 ms, chain says 0 ms"):
+            parse(write_recording(tmp_path, chain=chain))
+
+    def test_stops_in_a_row(self, tmp_path: Path):
+        record, other = parse(stops_in_a_row(tmp_path))
+        assert other == [(f"Cardionics chain: the recording of {PREFIX}.chn stops and resumes "
+                          "3 time(s), the 10.5 s it is stopped are filled with NaN")]
+        assert [(f.name, f.samples) for f in record.ecg_files] == [
+            (f"{PREFIX}.ecg", 3560), (f"{PREFIX}_1.ecg", 40), (f"{PREFIX}_2.ecg", 50),
+            (f"{PREFIX}_3.ecg", 2), (f"{PREFIX}_4.ecg", 30)]
+        # The pause is counted from the first of two End records in a row
+        assert [(p["before"], p["seconds"], p["first_sample"]) for p in record.raw_metadata["pauses"]] == [
+            (f"{PREFIX}_1.ecg", 2.0, 3560), (f"{PREFIX}_2.ecg", 5.0, 3620),
+            (f"{PREFIX}_3.ecg", 3.5, 3720)]
+        expected = with_pauses(expected_ramp(368.2), [(3560, 20), (3600, 50), (3650, 35)])
+        np.testing.assert_array_equal(record.leads[0].samples, expected)
+        assert record.raw_metadata["end_written_at"] == datetime(2009, 9, 17, 8, 27, 30, 700000)
+
+    def test_end_records_in_a_row_at_the_end(self, tmp_path: Path):
+        chain = recorder_chain() + end_record(1951, (17, 9, 2009, 8, 54, 0, 0))
+        record, other = parse(write_recording(tmp_path, chain=chain))
+        assert other == []
+        assert record.raw_metadata["end_written_at"] == datetime(2009, 9, 17, 8, 53, 49, 796000)
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+
+    def test_resumed_without_end_record(self, tmp_path: Path):
+        record, other = parse(resumed_without_end_record(tmp_path))
+        assert other == [(f"Cardionics chain: {PREFIX}.chn has no End record after its last "
+                          "chunk, the recording may be incomplete"), PAUSE_WARNING]
+        assert record.raw_metadata["end_record"] is False
+        assert record.raw_metadata["chunks"][-1]["end_s"] is None
+        assert record.ecg_files[-1].end == START + timedelta(seconds=71.5 + 940)
+        assert record.recording.duration == timedelta(seconds=53.5 + 958)
+
+    @pytest.mark.parametrize("resumed", [
+        (17, 9, 2009, 8, 21, 20, 0),     # before the End record
+        (19, 9, 2009, 8, 21, 24, 0),     # two days later
+        (0, 0, 0, 0, 0, 0, 0),           # not a date
+    ], ids=["before", "too long", "no date"])
+    def test_pause_of_unknown_length(self, tmp_path: Path, resumed: tuple):
+        chain = false_start_chain(resumed=resumed)
+        record, other = parse(write_recording(tmp_path, seconds=(18, 900, 100), chain=chain))
+        assert other == [(f"Cardionics chain: the recording of {PREFIX}.chn stops before "
+                          f"{PREFIX}_1.ecg and the write times of the chain do not tell for how "
+                          "long, the samples follow without a gap")]
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1018))
+        pause, = record.raw_metadata["pauses"]
+        assert (pause["before"], pause["seconds"], pause["samples"]) == (f"{PREFIX}_1.ecg", None, 0)
+        assert record.ecg_files[1].start == START + timedelta(seconds=18)
+
+    def test_chunk_that_resumes_cannot_be_read(self, tmp_path: Path):
+        record, other = parse(gap_after_a_pause(tmp_path))
+        assert other == [gap_warning(f"{PREFIX}_1.ecg", 900), PAUSE_WARNING]
+        expected = with_pauses(expected_ramp(1018), [(180, 535)])
+        expected[715:9715] = np.nan
+        np.testing.assert_array_equal(record.leads[0].samples, expected)
+        assert [f.error for f in record.ecg_files] == ["", BAD_MAGIC, ""]
+
+    def test_start_when_the_first_chunk_cannot_be_read(self, tmp_path: Path):
+        record, other = parse(false_start_that_cannot_be_read(tmp_path))
+        assert other == [gap_warning(f"{PREFIX}.ecg", 18), PAUSE_WARNING,
+                         start_warning(f"{PREFIX}_1.ecg")]
+        assert record.recording.date == START
+        assert record.ecg_files[1].start == START + timedelta(seconds=71.5)
+
+    def test_start_from_chunk_headers_with_their_own_start(self, tmp_path: Path):
+        path = false_start_chunk_starts(tmp_path)
+        overwrite_start(tmp_path / f"{PREFIX}.ecg", size=600)
+        record, other = parse(path)
+        assert start_warning(f"{PREFIX}_1.ecg", record.recording.date) in other
+        # The headers store whole seconds
+        assert abs((record.recording.date - START).total_seconds()) <= 1
+
+    def test_start_from_one_header_and_the_write_times(self, tmp_path: Path):
+        chain = false_start_chain()[:2 * 276] + end_record(918, (17, 9, 2009, 8, 37, 17, 500))
+        path = write_recording(tmp_path, seconds=(18, 900), chain=chain)
+        (tmp_path / f"{PREFIX}_1.ecg").write_bytes(
+            ishne_chunk(180, 9000, START + timedelta(seconds=71.5)))
+        overwrite_start(tmp_path / f"{PREFIX}.ecg", size=600)
+        record, other = parse(path)
+        assert start_warning(f"{PREFIX}_1.ecg", record.recording.date) in other
+        assert abs((record.recording.date - START).total_seconds()) <= 1
+
+    @pytest.mark.parametrize("extra, fault", [
+        (chain_record(900, 1951, (17, 9, 2009, 9, 0, 0, 0), "notes.txt"),
+         "'notes.txt' is not an ISHNE .ecg file"),
+        (bytes(276), "'' is not an ISHNE .ecg file"),
+        (chain_record(900, 1900, (17, 9, 2009, 9, 0, 0, 0), f"{PREFIX}_3.ecg"),
+         f"{PREFIX}_3.ecg is at 1900 s, the recording stopped at 1951 s"),
+        (chain_record(900, 1951, (17, 9, 2009, 9, 0, 0, 0), f"{PREFIX}_3.ecg")
+         + end_record(1900, (17, 9, 2009, 9, 1, 0, 0)),
+         "End is at 1900 s, after 1951 s"),
+    ], ids=["not a chunk", "empty record", "another time", "times go back"])
+    def test_records_that_do_not_continue_the_recording(self, tmp_path: Path, extra, fault):
+        record, other = parse(write_recording(tmp_path, chain=recorder_chain() + extra))
+        assert other == [(f"Cardionics chain: {len(extra) // 276} record(s) after the End record "
+                          f"of {PREFIX}.chn do not continue the recording ({fault}), ignored")]
+        np.testing.assert_array_equal(record.leads[0].samples, expected_ramp(1951))
+        assert record.raw_metadata["pauses"] == []
+
+    def test_chunk_listed_before_and_after_a_stop(self, tmp_path: Path):
+        chain = recorder_chain() + chain_record(900, 1951, (17, 9, 2009, 9, 0, 0, 0),
+                                                f"{PREFIX}_1.ecg")
+        with pytest.raises(CorruptedFileError, match="lists a chunk twice"):
+            parse(write_recording(tmp_path, chain=chain))
+
+    def test_chunk_missing_after_a_stop(self, tmp_path: Path):
+        path = false_start(tmp_path)
+        (tmp_path / f"{PREFIX}_2.ecg").unlink()
+        record, other = parse(path)
+        assert other == [gap_warning(f"{PREFIX}_2.ecg", 100, MISSING), PAUSE_WARNING]
+        assert record.recording.duration == timedelta(seconds=1071.5)
+
+    def test_file_parser(self, tmp_path: Path):
+        path = false_start(tmp_path)
+        with pytest.warns(UserWarning, match="stops and resumes 1 time"):
+            record = FileParser.parse(path)
+        assert record.source_format == "cardionics_chain"
+        assert len(record.leads[0].samples) == 10715
+
+
 READABLE = [
     recording, chunk_headers_with_their_own_start, lengths_within_one_second, no_end_record,
     stopped_within_its_first_second, chunk_with_an_odd_byte, late_chunk,
@@ -1317,6 +1595,9 @@ READABLE = [
     gap_at_the_start_chunk_starts, gap_at_the_start_one_chunk_left,
     gap_at_the_start_and_no_start_time, gap_at_the_end, gap_at_the_end_without_end_record,
     damaged_header, missing_chunk, missing_first_chunk, missing_last_chunk_without_end_record,
+    false_start, false_start_chunk_starts, stopped_as_a_chunk_starts, stops_in_a_row,
+    resumed_without_end_record, pause_of_unknown_length, gap_after_a_pause,
+    false_start_that_cannot_be_read,
 ]
 REJECTED = [
     every_chunk_missing, missing_chunk_longer_than_a_chunk, short_chunk, total_over_one_second, other_patient, other_sampling_rate,
@@ -1344,7 +1625,8 @@ class TestWithoutSamples:
             assert lead.samples.dtype == np.float64
             assert lead.samples.shape == (0,)
         # The lengths are those of the samples the full parse joins
-        assert sum(f.samples for f in header.ecg_files) == len(full.leads[0].samples)
+        paused = sum(pause["samples"] for pause in header.raw_metadata["pauses"])
+        assert sum(f.samples for f in header.ecg_files) + paused == len(full.leads[0].samples)
 
     @pytest.mark.parametrize("recording", REJECTED, ids=lambda f: f.__name__)
     def test_errors_are_the_same_without_the_samples(self, tmp_path: Path, recording):
